@@ -32,11 +32,31 @@ COLORS = {}
 CONDITION_COLORS = {'C1': '#1f77b4', 'C2': '#ff7f0e', 'C3': '#2ca02c'}
 
 
+def style_axes(ax):
+    ax.xaxis.label.set_size(22)
+    ax.yaxis.label.set_size(22)
+    ax.tick_params(axis='both', labelsize=18)
+
+
+def series_label(series):
+    if series['participant'] == 'Mean':
+        return series['condition']
+    return f"{series['participant']} / {series['condition']}"
+
+
+def series_legend(ax):
+    handles, _ = ax.get_legend_handles_labels()
+    if handles:
+        ax.legend(loc='upper left', bbox_to_anchor=(1, 1), frameon=False,
+                  ncols=(len(handles) + 24) // 25, fontsize=13)
+
+
 def plot_result(result, key):
     learning = key in ('learning', 'learning_inverse_TPe')
     metric = ('1/TPe' if key == 'learning_inverse_TPe' else 'MT') if learning else key.split('_')[-1]
     fig = Figure(figsize=(16, 10), dpi=100, layout='constrained')
     ax = fig.subplots()
+    style_axes(ax)
     options = result['options']
     conditions = options['conditions']
     labels = sorted({s['participant'] for s in result['summary']})
@@ -46,7 +66,7 @@ def plot_result(result, key):
             for i, condition in enumerate(conditions):
                 row = next((s for s in result['summary'] if s['participant'] == 'Mean' and s['condition'] == condition), None)
                 value = row[metric] if row and row[metric] is not None else float('nan')
-                ax.bar(i, value, width=.65, label=condition, color=CONDITION_COLORS.get(condition, '#0f766e'))
+                ax.bar(i, value, width=.65, color=CONDITION_COLORS.get(condition, '#0f766e'))
         else:
             for j, label in enumerate(labels):
                 xs, ys = [], []
@@ -59,13 +79,13 @@ def plot_result(result, key):
         ax.set_xlabel('Condition')
     elif learning:
         for fit in result['inverseFits' if metric == '1/TPe' else 'fits']:
-            label = f"{fit['participant']} / {fit['condition']}"
+            label = series_label(fit)
             color = (CONDITION_COLORS.get(fit['condition'], '#0f766e') if options['mode'] == 'mean'
                      else COLORS.get(fit['participant'], '#0f766e'))
             ax.scatter(fit['observedX'], fit['observedY'], s=10, alpha=.3, color=color)
             if fit['ok']:
                 ax.plot(fit['x'], fit['y'], color=color, linestyle=styles[conditions.index(fit['condition']) % 4], label=label)
-        ax.set_xlabel('Original trial number within condition (N)')
+        ax.set_xlabel('Trial number within condition')
     else:
         for line in result['series']:
             y = [v if v is not None else float('nan') for v in line[metric]]
@@ -74,8 +94,8 @@ def plot_result(result, key):
             linestyle = ('-' if key == 'trend_MT' and options['mode'] == 'mean'
                          else styles[conditions.index(line['condition']) % len(styles)])
             ax.plot(line['x'], y, marker='o', markersize=4, color=color,
-                    linestyle=linestyle, label=f"{line['participant']} / {line['condition']}")
-        ax.set_xlabel(f"Original trial number / {options['bin']}-trial bins (midpoint)")
+                    linestyle=linestyle, label=series_label(line))
+        ax.set_xlabel(f"Trial number ({options['bin']}-trial bin midpoint)")
     start, end = trial_range(options)
     if not key.startswith('mean_') and (start > 1 or end is not None):
         last = end if end is not None else max(
@@ -83,37 +103,22 @@ def plot_result(result, key):
             + [x for fit in result['fits'] for x in fit['observedX']])
         ax.set_xlim(start - 1, max(last, start))
     unit = {'MT': 'ms', 'ER': '%', 'TPe': '1/s', '1/TPe': 's', 'IP': 'ms', 'MTVariance': 'ms²', 'We': 'px'}[metric]
-    metric_label = {'MTVariance': 'Within-participant MT sample variance', 'We': 'Mean trial We'}.get(metric, metric)
+    metric_label = {'MTVariance': 'Within-participant MT sample variance', 'We': 'Mean trial We',
+                    'IP': 'IP, core MT / nominal ID'}.get(metric, metric)
     ax.set_ylabel(f'{metric_label} ({unit})')
-    plot_scope = 'coreMtMs / (amplitude / width)' if metric == 'IP' else options['scope']
-    ax.set_title(f"{'Learning curve: ' + metric if learning else metric_label + ' trend' if metric in ('MTVariance', 'We') else key.replace('_', ' ').title()} | {options['phase']} | {plot_scope}", loc='left', fontsize=20)
     ax.spines[['top', 'right']].set_visible(False)
     ax.grid(axis='y', alpha=.18)
     if metric == 'ER':
         ax.set_ylim(0, 100)
     elif not (learning and options.get('aBound') == 'free'):
         ax.set_ylim(bottom=0)
-    handles, _ = ax.get_legend_handles_labels()
-    if handles:
-        ax.legend(loc='upper left', bbox_to_anchor=(1.01, 1), frameon=False, fontsize=10)
+    series_legend(ax)
     if not result['summary']:
         ax.text(.5, .5, 'No data for the current selection', transform=ax.transAxes, ha='center')
     if metric == 'IP' and result['summary'] and all(v is None for line in result['series'] for v in line['IP']):
         ax.text(.5, .5, 'IP unavailable: valid core MT and nominal ID required', transform=ax.transAxes, ha='center')
     if metric in ('MTVariance', 'We') and result['summary'] and all(v is None for line in result['series'] for v in line[metric]):
         ax.text(.5, .5, 'Insufficient valid data for ' + metric_label, transform=ax.transAxes, ha='center')
-    boundary_note = 'Exclude boundary trials' if options['excludeBoundaryTrials'] else 'Keep boundary trials'
-    outlier_note = {'none': 'MT outliers: none', 'trial3sd': 'MT outliers: trial mean ±3SD',
-                    'curve3sd': 'MT outliers: curve residual ±3SD',
-                    'trial1_5sd': 'MT outliers: trial mean ±1.5SD',
-                    'curve1_5sd': 'MT outliers: curve residual ±1.5SD'}[options['mtOutlier']]
-    formula = 'A+B*N^(-a)' if options.get('curveModel') == 'power' else 'A+B*(N+E)^(-a)'
-    bound_note = 'A unrestricted' if options.get('aBound') == 'free' else 'A >= 0'
-    if options.get('aBound') == 'fixed_core':
-        bound_note = 'Core MT A fixed: C1=84, C2=253, C3=315 ms; other fits A >= 0'
-    fig.supxlabel(f"Model: {formula} | {bound_note}\n"
-                  f"{'Keep counted trials with coreExitMs' if options['exclude'] else 'All attempts'} | {boundary_note} | {outlier_note} | {options['mode']} | "
-                  f"trials={start}-{end if end is not None else 'all'} | rows={result['included']} | participants={','.join(options['participants'])}", fontsize=10)
     data = io.BytesIO()
     fig.savefig(data, format='png', dpi=100)
     return data.getvalue()
@@ -122,13 +127,14 @@ def plot_result(result, key):
 def plot_regression(result, model):
     fig = Figure(figsize=(16, 10), dpi=100, layout='constrained')
     ax = fig.subplots()
+    style_axes(ax)
     options = result['options']
     conditions = options['conditions']
     styles = ['-', '--', ':', '-.']
     for fit in result['regressionFits'][model]:
         color = (CONDITION_COLORS.get(fit['condition'], '#0f766e') if options['mode'] == 'mean'
                  else COLORS.get(fit['participant'], '#0f766e'))
-        label = f"{fit['participant']} / {fit['condition']}"
+        label = series_label(fit)
         ax.scatter(fit['observedX'], fit['observedY'], s=10, alpha=.3, color=color)
         if fit['ok']:
             ax.plot(fit['x'], fit['y'], color=color,
@@ -137,23 +143,15 @@ def plot_regression(result, model):
     if start > 1 or end is not None:
         last = end if end is not None else max([start] + [x for fit in result['regressionFits'][model] for x in fit['observedX']])
         ax.set_xlim(start - 1, max(last, start))
-    details = next(item for item in result['regressionModels'] if item['key'] == model)
-    ax.set_xlabel('Original trial number within condition (N)')
+    ax.set_xlabel('Trial number within condition')
     ax.set_ylabel('1/TPe (s)' if options.get('regressionMetric') == '1/TPe' else 'MT (ms)')
-    ax.set_title(f"{details['plotTitle']} | {details['formula']} | {options['scope']}", loc='left', fontsize=20)
     ax.set_ylim(bottom=0)
     ax.spines[['top', 'right']].set_visible(False)
     ax.grid(axis='y', alpha=.18)
-    handles, _ = ax.get_legend_handles_labels()
-    if handles:
-        ax.legend(loc='upper left', bbox_to_anchor=(1.01, 1), frameon=False, fontsize=10)
+    series_legend(ax)
     if not result['regressionFits'][model]:
         message = 'Regression is available for practice data only' if options['phase'] != 'practice' else 'No data for the current selection'
         ax.text(.5, .5, message, transform=ax.transAxes, ha='center')
-    boundary = 'Exclude boundary trials' if options['excludeBoundaryTrials'] else 'Keep boundary trials'
-    fig.supxlabel(f"{'Keep counted trials with coreExitMs' if options['exclude'] else 'All attempts'} | {boundary} | "
-                  f"outliers={options['mtOutlier']} | {options['mode']} | trials={start}-{end if end is not None else 'all'} | "
-                  f"rows={result['included']} | participants={','.join(options['participants'])}", fontsize=10)
     data = io.BytesIO()
     fig.savefig(data, format='png', dpi=100)
     return data.getvalue()
@@ -206,7 +204,8 @@ def plot_trajectory(data):
     amplitude, width, mode = next(iter(shapes))
     size, origin, direction, normal = task_geometry(amplitude, width)
     fig = Figure(figsize=(16, 10), dpi=100)
-    ax = fig.add_axes([.06, .19, .90, .73])
+    ax = fig.add_axes([.09, .19, .88, .79])
+    style_axes(ax)
     ax.set_facecolor('#d8dce3')
     half = max(width, 8) / 2
     corners = np.array([[0, 0], [size[0], 0], [0, size[1]], size])
@@ -225,8 +224,8 @@ def plot_trajectory(data):
         point = origin + direction * value
         ends = np.array([point - normal * half, point + normal * half])
         ax.plot(ends[:, 0], ends[:, 1], '--', color='#64748b', linewidth=.8)
-        ax.text(*(point - normal * (half + 18)), label, fontsize=9, ha='center')
-    missing, rendered = [], 0
+        ax.text(*(point - normal * (half + 18)), label, fontsize=13, ha='center')
+    missing, drawn_trials = [], set()
     palette = matplotlib.colormaps['tab10']
     for r in selected:
         points = r['trajectory' if data['scope'] == 'full' else 'coreTrajectory']
@@ -235,18 +234,15 @@ def plot_trajectory(data):
             missing.append(label)
             continue
         ax.plot(points[:, 1], points[:, 2], color=palette((r['n'] - 1) % 10), alpha=.8,
-                linewidth=1.3, marker='.' if len(points) == 1 else None, label=label)
-        rendered += 1
+                linewidth=1.3, marker='.' if len(points) == 1 else None,
+                label=None if r['n'] in drawn_trials else f"N={r['n']}")
+        drawn_trials.add(r['n'])
     ax.set(xlim=(0, size[0]), ylim=(size[1], 0), xlabel='Canvas X (px)', ylabel='Canvas Y (px)')
     ax.set_aspect('equal')
-    ax.set_title(f"P{data['participant']} / {data['condition']} / {data['phase']} / N={block}-{block + 9}\n"
-                 f"{data['scope']} trajectory | A={amplitude:g}px, W={width:g}px | all records selectable")
-    if rendered:
-        ax.legend(loc='upper center', bbox_to_anchor=(.5, -.09), ncol=5, fontsize=8)
+    if drawn_trials:
+        ax.legend(loc='upper center', bbox_to_anchor=(.5, -.13), ncol=5, fontsize=13, frameon=False)
     else:
         ax.text(.5, .5, 'No drawable trajectories', transform=ax.transAxes, ha='center')
-    fig.text(.06, .025, f"Canvas coordinates: 2560x1440 px | core boundaries: dashed | selected={len(selected)}, drawn={rendered}\n"
-             'Retries share the color of their original trial number. No analysis exclusions applied.', fontsize=9)
     stream = io.BytesIO()
     fig.savefig(stream, format='png', dpi=100)
     return stream.getvalue(), missing
