@@ -38,6 +38,13 @@ def style_axes(ax):
     ax.tick_params(axis='both', labelsize=18)
 
 
+def draw_trial_guides(ax):
+    left, right = ax.get_xlim()
+    for trial in (100, 200, 300):
+        if left <= trial <= right:
+            ax.axvline(trial, color='0.65', linestyle='--', linewidth=1, zorder=0)
+
+
 def series_label(series):
     if series['participant'] == 'Mean':
         return series['condition']
@@ -91,8 +98,7 @@ def plot_result(result, key):
             y = [v if v is not None else float('nan') for v in line[metric]]
             color = (CONDITION_COLORS.get(line['condition'], '#0f766e') if options['mode'] == 'mean'
                      else COLORS.get(line['participant'], '#0f766e'))
-            linestyle = ('-' if key == 'trend_MT' and options['mode'] == 'mean'
-                         else styles[conditions.index(line['condition']) % len(styles)])
+            linestyle = styles[conditions.index(line['condition']) % len(styles)]
             ax.plot(line['x'], y, marker='o', markersize=4, color=color,
                     linestyle=linestyle, label=series_label(line))
         ax.set_xlabel(f"Trial number ({options['bin']}-trial bin midpoint)")
@@ -102,6 +108,8 @@ def plot_result(result, key):
             [start] + [x for line in result['series'] for x in line['x']]
             + [x for fit in result['fits'] for x in fit['observedX']])
         ax.set_xlim(start - 1, max(last, start))
+    if not key.startswith('mean_') and ax.has_data():
+        draw_trial_guides(ax)
     unit = {'MT': 'ms', 'ER': '%', 'TPe': '1/s', '1/TPe': 's', 'IP': 'ms', 'MTVariance': 'ms²', 'We': 'px'}[metric]
     metric_label = {'MTVariance': 'Within-participant MT sample variance', 'We': 'Mean trial We',
                     'IP': 'IP, core MT / nominal ID'}.get(metric, metric)
@@ -143,6 +151,8 @@ def plot_regression(result, model):
     if start > 1 or end is not None:
         last = end if end is not None else max([start] + [x for fit in result['regressionFits'][model] for x in fit['observedX']])
         ax.set_xlim(start - 1, max(last, start))
+    if ax.has_data():
+        draw_trial_guides(ax)
     ax.set_xlabel('Trial number within condition')
     ax.set_ylabel('1/TPe (s)' if options.get('regressionMetric') == '1/TPe' else 'MT (ms)')
     ax.set_ylim(bottom=0)
