@@ -274,6 +274,7 @@ def metadata():
 def validate(data):
     start, end = trial_range(data)
     data = dict(data, trialStart=start, trialEnd=end,
+                excludeDeviation=data.get('excludeDeviation', False),
                 excludeBoundaryTrials=data.get('excludeBoundaryTrials', False),
                 mtOutlier=data.get('mtOutlier', 'none'), curveModel=data.get('curveModel', 'shifted'),
                 aBound=data.get('aBound', 'nonnegative'))
@@ -286,7 +287,7 @@ def validate(data):
         raise ValueError('対象区間またはphaseが不正です')
     if data.get('mode') not in ('individual', 'mean') or data.get('bin') not in (10, 50, 100):
         raise ValueError('表示方法または区間幅が不正です')
-    if not isinstance(data.get('exclude'), bool) or not isinstance(data.get('excludeBoundaryTrials'), bool):
+    if not all(isinstance(data.get(key), bool) for key in ('exclude', 'excludeDeviation', 'excludeBoundaryTrials')):
         raise ValueError('除外設定が不正です')
     if data.get('mtOutlier') not in MT_OUTLIERS:
         raise ValueError('MT外れ値除外の設定が不正です')
@@ -294,7 +295,7 @@ def validate(data):
         if not isinstance(data.get(key), list) or any(v not in meta[key] for v in data[key]):
             raise ValueError('選択が不正です')
         data[key] = sorted(set(data[key]))
-    return {k: data[k] for k in ('scope', 'phase', 'mode', 'bin', 'exclude', 'excludeBoundaryTrials', 'mtOutlier', 'curveModel', 'aBound',
+    return {k: data[k] for k in ('scope', 'phase', 'mode', 'bin', 'exclude', 'excludeDeviation', 'excludeBoundaryTrials', 'mtOutlier', 'curveModel', 'aBound',
                                   'participants', 'conditions', 'trialStart', 'trialEnd')}
 
 
@@ -321,6 +322,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.respond(403, dict(error='ローカル接続のみ許可しています'))
         if self.path == '/':
             self.respond(200, (ROOT / 'index.html').read_bytes(), 'text/html; charset=utf-8')
+        elif self.path == '/error-report.js':
+            self.respond(200, (ROOT / 'error-report.js').read_bytes(), 'text/javascript; charset=utf-8')
         elif self.path == '/regression':
             self.respond(200, (ROOT / 'regression.html').read_bytes(), 'text/html; charset=utf-8')
         elif self.path == '/trajectory':
@@ -401,11 +404,12 @@ class Handler(BaseHTTPRequestHandler):
                         stream.write(charts[key])
                     return self.respond(200, dict(path=str(path)))
                 boundary = 'boundary-excluded' if options['excludeBoundaryTrials'] else 'boundary-kept'
+                deviation = 'dev-excl' if options.get('excludeDeviation') else 'dev-incl'
                 if key == 'trend_IP':
                     key_name = 'trend_IP_coreMtMs_nominalID_ms'
                 else:
                     key_name = key
-                name = f"{key_name}_{options['curveModel']}_A-{options['aBound']}_trials{options['trialStart']}-{options['trialEnd'] if options['trialEnd'] is not None else 'all'}_{options['phase']}_{options['scope']}_{'-'.join(options['conditions'])}_{options['mode']}_bin{options['bin']}_{'counted-core-exit' if options['exclude'] else 'all'}_{boundary}_{options['mtOutlier']}_P{'-'.join(options['participants'])}_{stamp}.png"
+                name = f"{key_name}_{deviation}_{options['curveModel']}_A-{options['aBound']}_trials{options['trialStart']}-{options['trialEnd'] if options['trialEnd'] is not None else 'all'}_{options['phase']}_{options['scope']}_{'-'.join(options['conditions'])}_{options['mode']}_bin{options['bin']}_{'counted-core-exit' if options['exclude'] else 'all'}_{boundary}_{options['mtOutlier']}_P{'-'.join(options['participants'])}_{stamp}.png"
                 name = re.sub(r'[^a-zA-Z0-9_.-]', '_', name)
                 if len(name.encode()) > 240:
                     name = name[:170] + '_' + stamp + '.png'

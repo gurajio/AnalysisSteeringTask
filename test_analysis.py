@@ -89,9 +89,16 @@ class AnalysisTests(unittest.TestCase):
         result = analyze(rows, options)
         self.assertEqual(result['included'], 2)
         self.assertEqual(result['summary'][0]['MT'], 200)
-        self.assertEqual(result['excluded'][0]['reason'], 'countedAsTrial=false')
+        self.assertIn('pointerup_mid_path', result['excluded'][0]['reason'])
         options['exclude'] = False
-        self.assertEqual(analyze(rows, options)['included'], 3)
+        rows.extend([dict(rows[0], errorType='excessive_deviation'),
+                     dict(rows[1], coreExitMs=None)])
+        result = analyze(rows, options)
+        self.assertEqual(result['included'], 2)
+        self.assertEqual(result['erIncluded'], 2)
+        self.assertEqual({r['category']: r['er'] for r in result['errorReport']},
+                         dict(none=1, near_goal_with_exit=1, near_goal_missing=0,
+                              excessive_deviation=0, pointerup_mid_path=0))
 
     def test_core_ip_units(self):
         self.assertAlmostEqual(core_ip(1000, 1350, 70), 1000 / (1350 / 70))
@@ -161,6 +168,30 @@ class AnalysisTests(unittest.TestCase):
         self.assertEqual(len(result['excluded']), 1)
         self.assertEqual(result['series'][0]['x'], [5.5])
         self.assertEqual(aggregate(rows[:2], 'ER', 'coreMtMs'), 50)
+
+    def test_deviation_filter_preserves_er(self):
+        rows = [dict(participant='001', condition='C2', phase='practice', n=n,
+                     countedAsTrial=True, coreExitMs=100, source='test.csv', line=n, attempt=n,
+                     errorType='deviation', region=region, IP=n,
+                     coreMtMs=dict(MT=n*10, ER=core_er, TPe=n, We=n),
+                     mtMs=dict(MT=n*20, ER=1, TPe=n, We=n))
+                for n, region, core_er in [(1, 'inside', 1), (2, 'outside', 0)]]
+        opts = dict(scope='coreMtMs', phase='practice', mode='mean', bin=10,
+                    participants=['001'], conditions=['C2'], exclude=True, excludeDeviation=True)
+        result = analyze(rows, opts)
+        self.assertEqual(result['fits'][0]['observedX'], [2])
+        self.assertEqual(result['summary'][0]['MT'], 20)
+        self.assertEqual(result['series'][0]['ER'], [50])
+        self.assertEqual(result['summary'][0]['erRows'], 2)
+        self.assertEqual(result['series'][0]['We'], [2])
+        kept = analyze(rows, dict(opts, excludeDeviation=False))
+        self.assertEqual(kept['summary'][0]['MT'], 15)
+        self.assertEqual(kept['summary'][0]['ER'], 50)
+        full = analyze(rows, dict(opts, scope='mtMs'))
+        self.assertEqual(full['included'], 0)
+        self.assertIsNone(full['summary'][0]['MT'])
+        self.assertEqual(full['summary'][0]['ER'], 100)
+        self.assertEqual(full['series'][0]['ER'], [100])
 
     def test_missing_er_is_not_zero(self):
         self.assertIsNone(aggregate([{'coreMtMs': {'ER': None}}], 'ER', 'coreMtMs'))

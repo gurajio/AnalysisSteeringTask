@@ -1,7 +1,7 @@
 import csv
 import json
 import math
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 
 import numpy as np
@@ -429,6 +429,10 @@ def analyze(rows, options, include_fits=True, observations=None):
             reasons.append('countedAsTrial=false')
         if options['exclude'] and row['coreExitMs'] is None:
             reasons.append('coreExitMs欠損')
+        if row['errorType'] in ('excessive_deviation', 'pointerup_mid_path'):
+            reasons.append(row['errorType'])
+        if row['errorType'] == 'near_goal_pointerup' and row['coreExitMs'] is None:
+            reasons.append('near_goal_pointerup（core未通過）')
         if options.get('excludeBoundaryTrials', False) and boundary_trial(row['n']):
             reasons.append('100・200・300試行周辺10試行')
         if reasons:
@@ -453,9 +457,20 @@ def analyze(rows, options, include_fits=True, observations=None):
             else:
                 kept.append(row)
         included = kept
+    er_rows = included
     groups = defaultdict(list)
-    for r in included:
-        groups[(r['condition'], r['participant'])].append(r)
+    metric_groups = defaultdict(list)
+    included = []
+    for row in er_rows:
+        key = (row['condition'], row['participant'])
+        groups[key].append(row)
+        if options.get('excludeDeviation', False) and row[scope]['ER'] == 1:
+            excluded.append(dict(participant=row['participant'], condition=row['condition'], n=row['n'],
+                                 attempt=row['attempt'], source=row['source'], line=row['line'],
+                                 reason='選択区間の逸脱（ER以外から除外）'))
+        else:
+            included.append(row)
+            metric_groups[key].append(row)
     summaries, series, fits, inverse_fits = [], [], [], []
     for condition in options['conditions']:
         members = {p: group for (c, p), group in groups.items() if c == condition}
@@ -464,9 +479,11 @@ def analyze(rows, options, include_fits=True, observations=None):
         labels = sorted(members) if mode == 'individual' else ['Mean']
         for label in labels:
             active = members if label == 'Mean' else {label: members[label]}
-            summary = dict(condition=condition, participant=label, rows=sum(map(len, active.values())), participants=len(active))
+            performance = {p: metric_groups[(condition, p)] for p in active}
+            summary = dict(condition=condition, participant=label, rows=sum(map(len, performance.values())),
+                           erRows=sum(map(len, active.values())), participants=len(active))
             for metric in ('MT', 'ER', 'TPe', 'IP'):
-                estimates = [aggregate(g, metric, scope) for g in active.values()]
+                estimates = [aggregate(g, metric, scope) for g in (active if metric == 'ER' else performance).values()]
                 summary[metric] = average(estimates) if metric != 'ER' or all(v is not None for v in estimates) else None
                 summary[metric + 'Participants'] = sum(v is not None for v in estimates)
             summaries.append(summary)
@@ -478,30 +495,39 @@ def analyze(rows, options, include_fits=True, observations=None):
                 left = max(block * width + 1, start)
                 right = min((block + 1) * width, end) if end is not None else (block + 1) * width
                 line['x'].append((left + right) / 2)
-                line['counts'].append(sum(map(len, block_groups)))
+                performance_blocks = [[r for r in group if (r['n'] - 1) // width == block] for group in performance.values()]
+                line['counts'].append(sum(map(len, performance_blocks)))
                 for metric in ('MT', 'ER', 'TPe', 'IP', 'MTVariance', 'We'):
-                    values = [aggregate(g, metric, scope) for g in block_groups]
+                    values = [aggregate(g, metric, scope) for g in (block_groups if metric == 'ER' else performance_blocks)]
                     line[metric].append(average(values) if metric != 'ER' or all(v is not None for v in values) else None)
                     if metric in ('MTVariance', 'We'):
                         line[metric + 'Participants'].append(sum(v is not None for v in values))
             series.append(line)
             if observations is not None and phase == 'practice':
-                x, y = trial_observations(active, scope, 'TPe', inverse=True)
+                x, y = trial_observations(performance, scope, 'TPe', inverse=True)
                 observations.append(dict(condition=condition, participant=label, observedX=x, observedY=y))
             if include_fits and phase == 'practice':
                 for metric, target in [('MT', fits), ('TPe', inverse_fits)]:
-                    x, y = trial_observations(active, scope, metric, inverse=metric == 'TPe')
+                    x, y = trial_observations(performance, scope, metric, inverse=metric == 'TPe')
                     target.append(dict(condition=condition, participant=label, observedX=x, observedY=y,
                                        **fit_curve(x, y, unit_scale=1000 if metric == 'TPe' else 1, model=model,
                                                    a_bound='nonnegative' if a_bound == 'fixed_core' else a_bound,
                                                    fixed_a=fixed_core_a(condition, scope, a_bound) if metric == 'MT' else None)))
-    regions = {key: sum(r['region'] == key for r in included if r['errorType'] == 'deviation')
+    regions = {key: sum(r['region'] == key for r in er_rows if r['errorType'] == 'deviation')
                for key in ('inside', 'outside', 'both', 'unknown', 'none')}
-    missing = {metric: sum(r[scope][metric] is None for r in included) for metric in ('MT', 'ER', 'TPe')}
+    missing = {metric: sum(r[scope][metric] is None for r in (er_rows if metric == 'ER' else included)) for metric in ('MT', 'ER', 'TPe')}
     missing['We'] = sum(r[scope].get('We') is None for r in included)
     missing['IP'] = sum(r.get('IP') is None for r in included)
-    return dict(summary=summaries, series=series, fits=fits, inverseFits=inverse_fits, excluded=excluded, regions=regions,
-                trialRange=dict(start=start, end=end), missing=missing, selected=len(selected), included=len(included), options=options)
+    def category(row):
+        if row['errorType'] == 'near_goal_pointerup':
+            return 'near_goal_missing' if row['coreExitMs'] is None else 'near_goal_with_exit'
+        return row['errorType']
+
+    selected_counts, er_counts, other_counts = (Counter(map(category, group)) for group in (selected, er_rows, included))
+    error_report = [dict(category=key, selected=selected_counts[key], er=er_counts[key], other=other_counts[key])
+                    for key in sorted(selected_counts)]
+    return dict(errorReport=error_report, errorCount=sum(r[scope]['ER'] == 1 for r in er_rows), summary=summaries, series=series, fits=fits, inverseFits=inverse_fits, excluded=excluded, regions=regions,
+                trialRange=dict(start=start, end=end), missing=missing, selected=len(selected), included=len(included), erIncluded=len(er_rows), options=options)
 
 
 def analyze_regressions(rows, options):
