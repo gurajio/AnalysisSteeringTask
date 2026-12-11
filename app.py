@@ -13,10 +13,12 @@ import io
 import json
 import re
 import secrets
+import tempfile
 import webbrowser
 from collections import OrderedDict
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from urllib.parse import parse_qs, urlsplit
 
 import numpy as np
 import matplotlib
@@ -24,12 +26,14 @@ matplotlib.use('Agg')
 from matplotlib.figure import Figure
 from matplotlib.patches import Polygon
 from analysis import MT_OUTLIERS, analyze, analyze_regressions, load_rows, trial_range
+from analysis import speed_profile, task_geometry, unique_times
 
 ROWS = []
 REVISION = secrets.token_hex(16)
 RESULTS = OrderedDict()
 COLORS = {}
 CONDITION_COLORS = {'C1': '#1f77b4', 'C2': '#ff7f0e', 'C3': '#2ca02c'}
+PROFILE_PAGE_SIZE = 6
 
 
 def style_axes(ax):
@@ -186,12 +190,185 @@ def trajectory_catalog(data):
                       for i, r in trajectory_rows(data)])
 
 
-def task_geometry(amplitude, width):
-    if amplitude is None or width is None or amplitude <= 0 or width <= 0:
-        raise ValueError('通路のamplitudeまたはwidthが不正です')
-    direction = np.array([np.sqrt(3) / 2, -.5])
-    size = np.maximum([2560, 1440], np.ceil(np.abs(direction) * (amplitude + 200) + 176))
-    return size, size / 2 - direction * amplitude / 2, direction, np.array([.5, np.sqrt(3) / 2])
+def replay_records(data):
+    if data.get('revision') != REVISION:
+        raise ValueError('CSVが再読み込みされました。ページを再読み込みしてください')
+    if data.get('criterion') not in ('failure', 'deviation'):
+        raise ValueError('起点の定義が不正です')
+    records = [(i, r) for i, r in enumerate(ROWS) if r['participant'] == data.get('participant')]
+    if not records:
+        raise ValueError('参加者の記録がありません')
+
+    def chronological(item):
+        row = item[1]
+        stamp = datetime.fromisoformat(row['startedAtIso'])
+        if stamp.tzinfo is None:
+            raise ValueError('開始時刻のタイムゾーンがありません')
+        return stamp, row['source'], row['line']
+
+    try:
+        return sorted(records, key=chronological), ''
+    except (TypeError, ValueError):
+        if len({r['source'] for _, r in records}) != 1:
+            raise ValueError('開始時刻が不明なため、この参加者の複数CSVを時系列に並べられません')
+        return sorted(records, key=lambda item: item[1]['line']), '開始時刻が揃わないため、同一CSVの記録順で表示しています。'
+
+
+def replay_trigger(row, criterion):
+    return not row['success'] if criterion == 'failure' else bool(row['deviationTimes'])
+
+
+def replay_label(row):
+    return dict(trial=row['n'], attempt=row['attempt'], phase=row['phase'], condition=row['condition'],
+                success=row['success'], error=row['errorType'], counted=row['countedAsTrial'],
+                source=row['source'], line=row['line'])
+
+
+def replay_catalog(data):
+    records, note = replay_records(data)
+    anchors = [dict(replay_label(r), id=key, following=min(5, len(records) - i - 1))
+               for i, (key, r) in enumerate(records) if replay_trigger(r, data['criterion'])]
+    return dict(anchors=anchors, note=note)
+
+
+def replay_window(data):
+    records, _ = replay_records(data)
+    if type(data.get('anchor')) is int:
+        for i, (key, row) in enumerate(records):
+            if key == data['anchor'] and replay_trigger(row, data['criterion']):
+                return row, [r for _, r in records[i + 1:i + 6]]
+    raise ValueError('選択した参加者・定義に該当する起点がありません')
+
+
+def replay_trial(row):
+    points = unique_times(row['trajectory'])
+    mt = row['mtMs']['MT']
+    span = max(mt or 0, float(points[-1, 0]) if len(points) else 0)
+    geometry = None
+    if row['amplitude'] and row['amplitude'] > 0 and row['width'] and row['width'] > 0:
+        size, start, direction, normal = task_geometry(row['amplitude'], row['width'])
+        geometry = dict(size=size.tolist(), start=start.tolist(), direction=direction.tolist(),
+                        normal=normal.tolist(), width=row['width'], amplitude=row['amplitude'],
+                        mode=row['experimentMode'])
+    return dict(replay_label(row), points=points.tolist(), events=row['deviationTimes'],
+                mt=mt, coreMt=row['coreMtMs']['MT'], span=span, geometry=geometry)
+
+
+def replay_clip(data):
+    origin, rows = replay_window(data)
+    return dict(origin=replay_trial(origin), trials=[replay_trial(row) for row in rows])
+
+
+def plot_speed(rows, curves):
+    origin = rows[0]
+    colors = ['#b43542', '#3b719a', '#518978', '#a7793a', '#766994', '#596875']
+    styles = ['-', '-', '--', '-.', ':', (0, (5, 2))]
+    fonts = ['Hiragino Sans', 'Noto Sans CJK JP', 'Yu Gothic', 'Meiryo', 'DejaVu Sans']
+    with matplotlib.rc_context({'font.family': 'sans-serif', 'font.sans-serif': fonts}):
+        fig = Figure(figsize=(8, 5), dpi=200, layout='constrained')
+        ax = fig.subplots()
+        for lo, hi in curves[0]['bands']:
+            if hi > lo:
+                ax.axvspan(lo, hi, facecolor='#c84c55', alpha=.13)
+            else:
+                ax.axvline(lo, color='#c84c55', alpha=.5, linewidth=1)
+        for i, (row, curve) in enumerate(zip(rows, curves)):
+            name = '起点' if i == 0 else f'+{i}'
+            label = f"{name}  試行{row['n']}（試み{row['attempt']}）"
+            if (row['phase'], row['condition']) != (origin['phase'], origin['condition']):
+                label += f" {row['phase']}/{row['condition']}"
+            if curve['issue']:
+                continue
+            ax.plot(curve['x'], curve['speed'], color=colors[i], linestyle=styles[i],
+                    marker='.', markersize=1.8, linewidth=1.55 if i == 0 else .95,
+                    alpha=.95 if i == 0 else .78, zorder=5 if i == 0 else 3, label=label)
+        ax.set(xlim=(0, 100), xlabel='core経路進捗（%）', ylabel='カーソル速度（px/s）')
+        ax.set_ylim(bottom=0, top=max(ax.get_ylim()[1], 1))
+        ax.set_xticks(range(0, 101, 10))
+        ax.spines[['right', 'top']].set_visible(False)
+        ax.grid(axis='y', alpha=.2)
+        ax.set_title(f"P{origin['participant']}  {origin['phase']} / {origin['condition']}    "
+                     f"逸脱試行 {origin['n']}（試み{origin['attempt']}）", loc='left', fontsize=14)
+        ax.legend(loc='upper center', bbox_to_anchor=(.5, -.17), ncol=3, fontsize=8, frameon=False)
+        note = '0%＝core入口、100%＝core出口。薄い赤帯は起点試行の逸脱中に通過した位置。'
+        if len({(r['phase'], r['condition'], r['amplitude'], r['width'], r['experimentMode']) for r in rows}) > 1:
+            note += '\nフェーズ・条件・通路のいずれかが異なる試みを含みます。各試行のcoreを基準に表示。'
+        fig.supxlabel(note, fontsize=8)
+        stream = io.BytesIO()
+        fig.savefig(stream, format='png', dpi=200)
+    return stream.getvalue()
+
+
+def speed_page(data):
+    phase, page = data.get('phase'), data.get('page', 1)
+    if phase not in ('practice', 'post') or type(page) is not int or page < 1:
+        raise ValueError('起点のphaseまたはページ番号が不正です')
+    records, note = replay_records(dict(data, criterion='deviation'))
+    anchors = [i for i, (_, r) in enumerate(records) if r['phase'] == phase and replay_trigger(r, 'deviation')]
+    groups = [anchors[i:i + PROFILE_PAGE_SIZE] for i in range(0, len(anchors), PROFILE_PAGE_SIZE)]
+    if page > max(1, len(groups)):
+        raise ValueError('表示範囲がありません')
+    pages = [dict(first=records[g[0]][1]['n'], last=records[g[-1]][1]['n']) for g in groups]
+    cards, profiles, images, names = [], {}, {}, {}
+    for pos in anchors[(page - 1) * PROFILE_PAGE_SIZE:page * PROFILE_PAGE_SIZE]:
+        window = records[pos:pos + 6]
+        rows = [r for _, r in window]
+        for key, row in window:
+            if key not in profiles:
+                profiles[key] = speed_profile(row)
+        curves = [profiles[key] for key, _ in window]
+        series = [dict(replay_label(r), amplitude=r['amplitude'], width=r['width'], mode=r['experimentMode'],
+                       issue=c['issue']) for r, c in zip(rows, curves)]
+        origin = rows[0]
+        key = f'profile_{window[0][0]}'
+        card = dict(key=key, series=series, events=len(origin['deviationTimes']), located=len(curves[0]['bands']),
+                    image=None)
+        if any(c['issue'] is None for c in curves):
+            png = plot_speed(rows, curves)
+            images[key] = png
+            names[key] = (f"speed_core-progress_P{origin['participant']}_{phase}_{origin['condition']}_"
+                          f"N{origin['n']}_attempt{origin['attempt']}_line{origin['line']}_next{len(rows)-1}")
+            card['image'] = base64.b64encode(png).decode()
+        cards.append(card)
+    token = None
+    if images:
+        token = secrets.token_hex(16)
+        RESULTS[token] = (dict(profileNames=names), images)
+        while len(RESULTS) > 12:
+            RESULTS.popitem(last=False)
+    return dict(page=page, pageSize=PROFILE_PAGE_SIZE, total=len(anchors), pages=pages,
+                cards=cards, token=token, note=note)
+
+
+def save_replay(data, mime, stream, length):
+    origin, rows = replay_window(data)
+    formats = {'video/mp4': 'mp4', 'video/quicktime': 'mov'}
+    if mime not in formats or length < 12 or length > 256 * 1024 * 1024:
+        raise ValueError('動画形式またはサイズが不正です（上限256 MiB）')
+    header = stream.read(12)
+    brand = b'isom' if mime == 'video/mp4' else b'qt  '
+    valid = header[4:8] == b'ftyp' and header[8:12] == brand
+    if len(header) != 12 or not valid:
+        raise ValueError('動画のヘッダーを確認できません')
+    stamp = datetime.now().astimezone().strftime('%Y%m%d_%H%M%S_%f')
+    label = (f"replay_P{origin['participant']}_{data['criterion']}_{origin['phase']}_{origin['condition']}"
+             f"_N{origin['n']}_attempt{origin['attempt']}_with-origin_next{len(rows)}")
+    name = re.sub(r'[^a-zA-Z0-9_.-]', '_', label)[:180]
+    folder = ROOT / 'output'
+    folder.mkdir(exist_ok=True)
+    path = folder / f"{name}_{stamp}.{formats[mime]}"
+    with tempfile.NamedTemporaryFile(dir=folder, prefix='.replay-') as temp:
+        temp.write(header)
+        remaining = length - len(header)
+        while remaining:
+            block = stream.read(min(1024 * 1024, remaining))
+            if not block:
+                raise ValueError('動画の転送が途中で終了しました')
+            temp.write(block)
+            remaining -= len(block)
+        temp.flush()
+        os.link(temp.name, path)
+    return dict(path=str(path))
 
 
 def plot_trajectory(data):
@@ -328,6 +505,12 @@ class Handler(BaseHTTPRequestHandler):
             self.respond(200, (ROOT / 'regression.html').read_bytes(), 'text/html; charset=utf-8')
         elif self.path == '/trajectory':
             self.respond(200, (ROOT / 'trajectory.html').read_bytes(), 'text/html; charset=utf-8')
+        elif self.path == '/replay':
+            self.respond(200, (ROOT / 'replay.html').read_bytes(), 'text/html; charset=utf-8')
+        elif self.path == '/speed-profiles':
+            self.respond(200, (ROOT / 'speed-profiles.html').read_bytes(), 'text/html; charset=utf-8')
+        elif self.path in ('/replay.js', '/replay-video.js'):
+            self.respond(200, (ROOT / self.path[1:]).read_bytes(), 'text/javascript; charset=utf-8')
         elif self.path == '/api/meta':
             self.respond(200, metadata())
         else:
@@ -339,6 +522,13 @@ class Handler(BaseHTTPRequestHandler):
             return self.respond(403, dict(error='ローカル接続のみ許可しています'))
         try:
             length = int(self.headers.get('Content-Length', '0'))
+            url = urlsplit(self.path)
+            if url.path == '/api/replay/save':
+                query = parse_qs(url.query)
+                selection = {k: query[k][0] for k in ('revision', 'participant', 'criterion')}
+                selection['anchor'] = int(query['anchor'][0])
+                mime = self.headers.get_content_type()
+                return self.respond(200, save_replay(selection, mime, self.rfile, length))
             if length <= 0 or length > 65536:
                 raise ValueError('リクエストのサイズが不正です')
             data = json.loads(self.rfile.read(length))
@@ -351,6 +541,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self.respond(200, metadata())
             if self.path == '/api/trajectory/catalog':
                 return self.respond(200, trajectory_catalog(data))
+            if self.path == '/api/replay/catalog':
+                return self.respond(200, replay_catalog(data))
+            if self.path == '/api/replay':
+                return self.respond(200, replay_clip(data))
+            if self.path == '/api/speed-profiles':
+                return self.respond(200, speed_page(data))
             if self.path == '/api/trajectory':
                 png, missing = plot_trajectory(data)
                 token = secrets.token_hex(16)
@@ -394,8 +590,11 @@ class Handler(BaseHTTPRequestHandler):
                 if key not in charts:
                     raise ValueError('図が見つかりません')
                 stamp = datetime.now().astimezone().strftime('%Y%m%d_%H%M%S_%f')
-                if options.get('trajectory'):
-                    name = f"trajectory_P{options['participant']}_{options['condition']}_{options['phase']}_{options['scope']}_trials{options['block']}-{options['block'] + 9}_all-records_{stamp}.png"
+                if 'profileNames' in options or options.get('trajectory'):
+                    if 'profileNames' in options:
+                        name = f"{options['profileNames'][key][:180]}_{stamp}.png"
+                    else:
+                        name = f"trajectory_P{options['participant']}_{options['condition']}_{options['phase']}_{options['scope']}_trials{options['block']}-{options['block'] + 9}_all-records_{stamp}.png"
                     name = re.sub(r'[^a-zA-Z0-9_.-]', '_', name)
                     folder = ROOT / 'output'
                     folder.mkdir(exist_ok=True)

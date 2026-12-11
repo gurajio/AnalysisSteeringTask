@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>失敗・逸脱とその後の5試行 | Steering Lab</title>
+<style>
+:root{font:15px/1.55 -apple-system,BlinkMacSystemFont,"Hiragino Sans",sans-serif;color:#193a3b;background:#f2f5f3}
+*{box-sizing:border-box}body{margin:0}header{background:#153e41;color:white;padding:20px max(24px,calc((100vw - 1450px)/2));display:flex;align-items:center;justify-content:space-between;gap:18px}
+h1,h2,p{margin:0}h1{font-size:clamp(22px,3vw,31px)}h2{font-size:17px}nav,.controls,.actions{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+nav a{color:inherit;text-decoration:none;border:1px solid #779e97;border-radius:7px;padding:7px 12px}main{max-width:1490px;margin:auto;padding:22px}
+.box{background:white;border:1px solid #d4e1dc;border-radius:12px;padding:18px}
+.fields{display:grid;grid-template-columns:minmax(95px,.6fr) minmax(195px,1.1fr) minmax(240px,2fr);gap:16px}
+label{display:grid;gap:5px;font-size:13px;font-weight:600}button,select{font:inherit;color:#193a3b;border:1px solid #b8ccc5;border-radius:7px;background:white;padding:8px 11px}
+select{width:100%;min-width:0}button,a{cursor:pointer}button:disabled,select:disabled{opacity:.5;cursor:default}button:not(:disabled):hover{background:#e7f2ed}
+.primary,.primary:not(:disabled):hover{background:#116c63;color:white;border-color:#116c63}input{accent-color:#116c63}a{color:#09695f}
+.layout{display:grid;grid-template-columns:minmax(0,1fr) minmax(230px,285px);gap:16px;align-items:start;margin-top:15px}
+.player{min-width:0}canvas{display:block;width:100%;height:auto;background:#eef3f1;border-radius:7px}
+.timeline{display:flex;align-items:center;gap:12px;margin:12px 0}.timeline input{width:100%;min-width:0}.timeline output{font-size:13px;white-space:nowrap;font-variant-numeric:tabular-nums}
+.speed{display:flex;align-items:center;gap:6px;font-weight:400}.speed select{width:auto}.actions{margin-left:auto}
+.hint,.detail,#status,#exportStatus{font-size:13px;line-height:1.65;color:#506b66;overflow-wrap:anywhere}
+#status{margin-top:10px}#exportStatus:not(:empty),.hint{margin-top:10px}.error{color:#a33826!important}
+.trial{width:100%;text-align:left;display:grid;gap:3px;margin-top:8px;line-height:1.45}.trial[aria-current=true]{border-color:#117568;background:#edf6f2;box-shadow:inset 3px 0 #117568}
+.trial strong{font-size:14px}.trial span{font-size:12px;color:#506b66}.detail{margin-top:10px;font-size:12px}[hidden]{display:none!important}
+@media(max-width:880px){.layout{grid-template-columns:minmax(0,1fr)}#chapters{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:8px}.trial{margin:0}aside h2{margin-bottom:8px}}
+@media(max-width:620px){header{align-items:flex-start;flex-direction:column;padding:14px}nav{gap:6px}nav a{font-size:13px}main{padding:10px}.box{padding:12px}.fields{grid-template-columns:1fr 1.65fr;gap:9px}.fields label:last-child{grid-column:1/-1}.controls{gap:7px}.actions{margin-left:0}}
+</style>
+</head>
+<body>
+<header><h1>失敗・逸脱とその後の5試行</h1><nav aria-label="分析ページ"><a href="/">通常の分析</a><a href="/regression">回帰</a><a href="/trajectory">軌跡の比較</a><a href="/speed-profiles">逸脱試行の速度と経路進捗</a></nav></header>
+<main>
+  <section class="box" aria-label="抽出する試行">
+    <div class="fields">
+      <label>参加者<select id="participant" disabled></select></label>
+      <label>起点の定義<select id="criterion" disabled><option value="failure">実験上の失敗（success=false）</option><option value="deviation">逸脱イベントあり（成功を含む）</option></select></label>
+      <label>起点の試行<select id="anchor" disabled></select></label>
+    </div>
+    <p id="status" role="status">参加者を読み込み中…</p>
+  </section>
+  <div class="layout" id="viewer" hidden>
+    <section class="box player" aria-label="軌跡の再生">
+      <canvas id="screen" width="1280" height="720" aria-label="カーソルの位置と、薄い赤の起点軌跡と灰色の後続軌跡の重ね描き"></canvas>
+      <div class="timeline"><input id="seek" type="range" min="0" max="1" value="0" step="1" aria-label="動画の再生位置"><output id="clock" for="seek"></output></div>
+      <div class="controls">
+        <button type="button" class="primary" id="play">再生</button>
+        <label class="speed">再生速度<select id="speed"><option value="0.5">0.5倍</option><option value="1" selected>1倍</option><option value="2">2倍</option></select></label>
+        <div class="actions"><button type="button" id="save">動画を保存</button><button type="button" id="cancel" hidden>書き出しを中止</button><a id="file" target="_blank" rel="noopener" hidden>保存した動画を開く</a></div>
+      </div>
+      <p id="exportStatus" role="status"></p>
+      <p class="hint">起点は薄い赤、後続は成否にかかわらず灰色で軌跡が残ります。中央の点線は通路の中心、横切る破線はcoreの入口と出口です。逸脱イベント中はカーソルがオレンジになります。試行間の待ち時間は省いています。</p>
+    </section>
+    <aside class="box"><h2>再生する試行</h2><div id="chapters"></div><p id="source" class="detail"></p></aside>
+  </div>
+</main>
+<script src="/replay-video.js"></script>
+<script src="/replay.js"></script>
+</body>
+</html>

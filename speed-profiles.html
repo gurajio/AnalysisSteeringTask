@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>逸脱試行の速度と経路進捗 | Steering Lab</title>
+<style>
+:root{font:15px/1.55 -apple-system,BlinkMacSystemFont,"Hiragino Sans",sans-serif;color:#1b3539;background:#f2f5f3}
+*{box-sizing:border-box}body{margin:0}header{background:#153e41;color:white;padding:20px max(20px,calc((100% - 1440px)/2));display:flex;align-items:center;justify-content:space-between;gap:15px;flex-wrap:wrap}
+h1{font-size:clamp(21px,3vw,27px);margin:0}h2{margin:0;font-size:19px}nav,.pager,.actions{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+nav a{color:white;text-decoration:none;border:1px solid #71928d;border-radius:6px;padding:6px 10px}nav a:hover{background:#295659}
+main{max-width:1480px;margin:auto;padding:20px}section.panel,article{background:#fff;border:1px solid #d9e4df;border-radius:12px;padding:17px}
+.filters{display:flex;align-items:flex-end;gap:12px 20px;flex-wrap:wrap}label.field{display:grid;gap:4px;font-weight:600}
+button,select{font:inherit;color:#193d40;border:1px solid #afc5bc;background:white;border-radius:6px;padding:7px 10px;min-height:37px}
+button{cursor:pointer}button:disabled,select:disabled{opacity:.5;cursor:default}button:hover:not(:disabled){background:#edf5f1}
+.help,summary{margin-top:8px}.help,.note,.status,.save-status{font-size:13px;color:#48635c}.help p{margin:.4em 0}
+.status{margin:12px 0 0}.error{color:#a73738}.charts{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin-top:14px;align-items:start}
+.card-head{display:flex;justify-content:space-between;align-items:flex-start;gap:10px;flex-wrap:wrap}.meta{font-size:13px;color:#536b65}
+article{min-width:0}.plot{display:block;width:100%;height:auto;margin:10px 0}.note{margin:5px 0}.save-status{overflow-wrap:anywhere}.save-status:empty{display:none}
+summary{cursor:pointer;font-size:14px;font-weight:600}.scroll{overflow-x:auto}table{border-collapse:collapse;font-size:13px;width:100%}th,td{text-align:left;vertical-align:top;border-bottom:1px solid #dce4df;padding:5px 8px;white-space:nowrap}
+dialog{border:1px solid #c3d3cd;border-radius:10px;max-width:min(96vw,1350px);padding:12px}dialog::backdrop{background:#132d35a8}dialog img{display:block;max-width:100%;max-height:80vh;object-fit:contain}dialog form{text-align:right}
+@media(max-width:920px){.charts{grid-template-columns:minmax(0,1fr)}}@media(max-width:610px){main{padding:10px}header{padding:15px}nav a{font-size:13px}.filters{gap:10px}section.panel,article{padding:12px}.pager{gap:5px}select{max-width:100%}}
+</style>
+</head>
+<body>
+<header><h1>逸脱試行の速度と経路進捗</h1><nav aria-label="分析ページ"><a href="/">通常の分析</a><a href="/regression">回帰</a><a href="/trajectory">軌跡の比較</a><a href="/replay">失敗・逸脱とその後の5試行</a></nav></header>
+<main>
+  <section class="panel" aria-label="表示する逸脱試行">
+    <div class="filters">
+      <label class="field">参加者<select id="participant" disabled></select></label>
+      <label class="field">起点のフェーズ<select id="phase" disabled><option value="practice">practice</option><option value="post">post</option></select></label>
+      <div class="pager"><button id="previous" type="button" disabled>前へ</button><label class="field">表示する逸脱試行<select id="page" disabled></select></label><button id="next" type="button" disabled>次へ</button></div>
+      <button id="refresh" type="button">再表示</button>
+    </div>
+    <p class="status" id="status" role="status">参加者を読み込み中…</p>
+    <details class="help"><summary>速度・進捗と試行の読み方</summary>
+      <p>横軸は通路の進行方向に投影した位置で、core入口が0%、出口が100%です。縦軸は連続する2点の実移動距離を経過秒数で割った速度（px/s）です。各区間の速度をその位置に記録順で描き、後戻りや途中終了も表示します。縦軸の上限は図ごとに調整します。</p>
+      <p>赤線が逸脱イベントを記録した起点試行、薄い赤帯がその逸脱中に通過した位置です。+1〜+5は同じ参加者の直後の試みです。フェーズの選択は起点に適用し、後続には再試行・失敗・条件やフェーズの切り替わりも含めます。</p>
+    </details>
+  </section>
+  <div id="charts" class="charts"></div>
+  <dialog id="zoom" aria-label="速度グラフの拡大表示"><form method="dialog"><button>閉じる</button></form><img id="large" alt=""></dialog>
+</main>
+<script>
+'use strict';
+const el = id => document.getElementById(id);
+let revision, generation = 0, page = 1;
+function node(tag, text, cls) {
+  const element = document.createElement(tag);
+  if (text !== undefined) element.textContent = text;
+  if (cls) element.className = cls;
+  return element;
+}
+async function api(path, data) {
+  const options = data === undefined ? {} : {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(data)};
+  const response = await fetch(path, options);
+  const value = await response.json();
+  if (!response.ok) throw Error(value.error || 'データを取得できませんでした');
+  return value;
+}
+function message(target, value, error = false) {
+  target.textContent = value;
+  target.classList.toggle('error', error);
+}
+function positionLabel(i) { return i === 0 ? '起点' : '+' + i; }
+function trialTable(series) {
+  const details = node('details'), scroll = node('div', undefined, 'scroll'), table = node('table');
+  const head = table.createTHead().insertRow();
+  for (const label of ['曲線','試行','試み','フェーズ','条件','通路 A × W (px)','実験モード','結果','出典']) head.append(node('th',label));
+  const body = table.createTBody();
+  series.forEach((r,i) => {
+    const tr = body.insertRow();
+    for (const v of [positionLabel(i),r.trial,r.attempt,r.phase,r.condition,
+         (r.amplitude ?? '—')+' × '+(r.width ?? '—'),r.mode,r.success?'成功':'失敗',r.source+' / '+r.line+'行']) tr.append(node('td',v));
+  });
+  scroll.append(table); details.append(node('summary','試行の内訳'),scroll); return details;
+}
+function chartCard(card, token, participant) {
+  const article=node('article'), head=node('div',undefined,'card-head'), title=node('div'), actions=node('div',undefined,'actions');
+  const r=card.series[0], heading='逸脱試行 '+r.trial+'（試み'+r.attempt+'）';
+  title.append(node('h2',heading),node('div','P'+participant+' · '+r.phase+' / '+r.condition+' · '+(r.success?'成功':'失敗')+' · 逸脱'+card.events+'件','meta'));
+  head.append(title,actions); article.append(head);
+  if (card.image) {
+    const img=node('img',undefined,'plot');
+    img.src='data:image/png;base64,'+card.image; img.alt=heading+'と後続'+(card.series.length-1)+'試行の速度とcore経路進捗';
+    const zoom=node('button','拡大'), save=node('button','PNGを保存'), status=node('p',undefined,'save-status');
+    status.setAttribute('role','status');
+    zoom.onclick=()=>{el('large').src=img.src; el('large').alt=img.alt; el('zoom').showModal();};
+    save.onclick=async()=>{
+      save.disabled=true;
+      try { const out=await api('/api/save',{token,key:card.key}); message(status,'保存しました　'+out.path); }
+      catch (e) { message(status,e.message+'　必要に応じて「再表示」を押してください。',true); }
+      finally { save.disabled=false; }
+    };
+    actions.append(zoom,save); article.append(img,status);
+  } else { article.append(node('p','この組にはcore内の速度を描画できる試行がありません。','note')); }
+  if (card.series.length<6) article.append(node('p','参加者の記録末尾のため、後続は'+(card.series.length-1)+'試行です。','note'));
+  if (card.located<card.events) article.append(node('p','core内の記録に位置を照合できた逸脱は'+card.events+'件中'+card.located+'件です。','note'));
+  if (card.series.some(s=>s.phase!==r.phase || s.condition!==r.condition || s.amplitude!==r.amplitude || s.width!==r.width || s.mode!==r.mode))
+    article.append(node('p','途中でフェーズ・条件・通路のいずれかが変わります。各曲線の記録は「試行の内訳」で確認できます。','note'));
+  card.series.forEach((s,i)=>{if(s.issue) article.append(node('p',positionLabel(i)+'（試行'+s.trial+'）を描画できません。'+s.issue,'note'));});
+  article.append(trialTable(card.series)); return article;
+}
+function clearPage() {
+  el('charts').replaceChildren(); el('page').replaceChildren();
+  for (const id of ['previous','page','next']) el(id).disabled=true;
+  if (el('zoom').open) el('zoom').close();
+}
+async function loadPage(number) {
+  const version=++generation, participant=el('participant').value;
+  page=number; clearPage(); message(el('status'),'逸脱試行の速度曲線を描画中…');
+  try {
+    const data=await api('/api/speed-profiles',{revision,participant,phase:el('phase').value,page:number});
+    if (version!==generation) return;
+    if (!data.total) {message(el('status'),'選択した参加者・フェーズに逸脱試行はありません。');return;}
+    data.pages.forEach((range,i)=>{
+      const first=i*data.pageSize+1, last=Math.min(first+data.pageSize-1,data.total);
+      el('page').add(new Option(first+'–'+last+'件目（試行'+range.first+'–'+range.last+'）',i+1));
+    });
+    el('page').value=String(number); el('page').disabled=data.pages.length<2;
+    el('previous').disabled=number===1; el('next').disabled=number===data.pages.length;
+    el('charts').replaceChildren(...data.cards.map(card=>chartCard(card,data.token,participant)));
+    const first=(number-1)*data.pageSize+1;
+    message(el('status'),'逸脱'+data.total+'試行のうち '+first+'–'+(first+data.cards.length-1)+'件を表示。赤線は起点、+1〜+5は後続試行。 '+data.note);
+  } catch (e) { if(version===generation) message(el('status'),e.message,true); }
+}
+async function initialize() {
+  const version=++generation, selected=el('participant').value, previousRevision=revision;
+  clearPage(); el('participant').disabled=el('phase').disabled=el('refresh').disabled=true;
+  message(el('status'),'参加者を読み込み中…');
+  try {
+    const meta=await api('/api/meta');
+    if (version!==generation) return;
+    revision=meta.revision; el('participant').replaceChildren();
+    for (const p of meta.participants) {
+      const cs=meta.conditions.filter(c=>meta.participantsByCondition[c].includes(p));
+      el('participant').add(new Option(p+(cs.length?'（'+cs.join('・')+'）':''),p));
+    }
+    if (!meta.participants.length) {message(el('status'),'inputCSVに参加者の記録がありません。');return;}
+    if (meta.participants.includes(selected)) el('participant').value=selected;
+    el('participant').disabled=el('phase').disabled=false;
+    loadPage(previousRevision===revision && selected===el('participant').value ? page : 1);
+  } catch (e) { if(version===generation) message(el('status'),e.message,true); }
+  finally { el('refresh').disabled=false; }
+}
+el('participant').onchange=el('phase').onchange=()=>loadPage(1);
+el('page').onchange=()=>loadPage(Number(el('page').value));
+el('previous').onclick=()=>loadPage(page-1); el('next').onclick=()=>loadPage(page+1);
+el('zoom').onclose=()=>el('large').removeAttribute('src');
+el('refresh').onclick=initialize;
+initialize();
+</script>
+</body>
+</html>

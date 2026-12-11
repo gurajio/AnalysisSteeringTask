@@ -36,6 +36,59 @@ def number(value):
         return None
 
 
+def unique_times(points):
+    if not len(points):
+        return points
+    return points[np.r_[np.diff(points[:, 0]) != 0, True]]
+
+
+def task_geometry(amplitude, width):
+    if amplitude is None or width is None or amplitude <= 0 or width <= 0:
+        raise ValueError('通路のamplitudeまたはwidthが不正です')
+    direction = np.array([np.sqrt(3) / 2, -.5])
+    size = np.maximum([2560, 1440], np.ceil(np.abs(direction) * (amplitude + 200) + 176))
+    return size, size / 2 - direction * amplitude / 2, direction, np.array([.5, np.sqrt(3) / 2])
+
+
+def speed_profile(row):
+    try:
+        _, start, direction, _ = task_geometry(row['amplitude'], row['width'])
+    except ValueError as exc:
+        return dict(x=[], speed=[], bands=[], issue=str(exc))
+    points = unique_times(row['trajectory'])
+    if len(points) < 2:
+        return dict(x=[], speed=[], bands=[], issue='異なる時刻の軌跡点が2点未満')
+    time, coords = points[:, 0], points[:, 1:3]
+    progress = ((coords - start) @ direction) * (100 / row['amplitude'])
+    delta = np.diff(coords, axis=0)
+    speeds = np.hypot(delta[:, 0], delta[:, 1]) / (np.diff(time) / 1000)
+    if not np.isfinite(progress).all() or not np.isfinite(speeds).all():
+        return dict(x=[], speed=[], bands=[], issue='進捗または速度を有限値で算出できません')
+    left, right = progress[:-1], progress[1:]
+    visible = ((np.minimum(left, right) < 100) & (np.maximum(left, right) > 0)
+               | ((left == right) & (left >= 0) & (left <= 100)))
+    bounds = np.clip(progress, 0, 100)
+    x, y, previous = [], [], -1
+    for i in np.flatnonzero(visible):
+        if x and (i != previous + 1 or not 0 <= progress[i] <= 100):
+            x.append(np.nan)
+            y.append(np.nan)
+        x.extend((bounds[i], bounds[i + 1]))
+        y.extend((speeds[i], speeds[i]))
+        previous = i
+    bands = []
+    for begin, end in row['deviationTimes']:
+        begin, end = max(begin, time[0]), min(end, time[-1])
+        if begin > end:
+            continue
+        edges = np.interp([begin, end], time, progress)
+        positions = np.r_[edges, progress[(time > begin) & (time < end)]]
+        lo, hi = max(0., positions.min()), min(100., positions.max())
+        if lo <= hi:
+            bands.append((lo, hi))
+    return dict(x=x, speed=y, bands=bands, issue=None if x else 'core内に速度を算出できる軌跡区間がありません')
+
+
 def clip_points(points, start, end):
     if start is None or end is None or end <= start or len(points) < 2:
         return None
@@ -113,9 +166,7 @@ def load_rows(folder):
                     if not np.isfinite(points).all() or (len(points) and np.any(np.diff(points[:, 0]) < 0)):
                         raise ValueError('軌跡の座標または時刻が不正です')
                     raw_points = points
-                    if len(points):
-                        keep = np.r_[np.diff(points[:, 0]) != 0, True]
-                        points = points[keep]
+                    points = unique_times(points)
                     events = json.loads(raw['deviationEvents'])
                     for event in events:
                         if not all(number(event.get(k)) is not None for k in ('startMs', 'endMs')) or event['endMs'] < event['startMs']:
@@ -129,7 +180,8 @@ def load_rows(folder):
                     rows.append(dict(participant=raw['participantId'], phase=raw['phase'], condition=raw['conditionId'],
                                      n=n, success=raw['success'].lower() == 'true',
                                      countedAsTrial=raw['countedAsTrial'].lower() == 'true', coreExitMs=exit_time,
-                                     source=path.name, line=line,
+                                     source=path.name, line=line, startedAtIso=raw['startedAtIso'],
+                                     deviationTimes=[(e['startMs'], e['endMs']) for e in events],
                                      trajectory=raw_points,
                                      coreTrajectory=core, amplitude=number(raw.get('amplitude')),
                                      width=number(raw.get('width')), experimentMode=raw.get('experimentMode', 'main'),

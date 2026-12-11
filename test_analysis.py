@@ -527,6 +527,149 @@ class AnalysisTests(unittest.TestCase):
 
 
 class TrajectoryTests(unittest.TestCase):
+    def test_core_speed_profile(self):
+        from analysis import speed_profile, task_geometry
+        _, origin, direction, normal = task_geometry(100, 20)
+        coords = [origin + along * direction + across * normal for along, across in
+                  [(-20, 0), (5, 99), (20, 0), (50, 40), (30, 40), (-10, 40), (-20, 40), (20, 40)]]
+        row = dict(amplitude=100, width=20, coreExitMs=None,
+                   trajectory=np.column_stack(([0, 10, 10, 30, 50, 60, 100, 110], coords)),
+                   deviationTimes=[(6, 15), (34, 45), (30, 30), (72, 85), (120, 130)])
+        result = speed_profile(row)
+        self.assertIsNone(result['issue'])
+        np.testing.assert_allclose(result['x'], [0, 20, 20, 50, 50, 30, 30, 0, np.nan, 0, 20], atol=1e-8)
+        np.testing.assert_allclose(result['speed'], [4000, 4000, 2500, 2500, 1000, 1000, 4000, 4000,
+                                                     np.nan, 4000, 4000])
+        np.testing.assert_allclose(result['bands'], [[4, 27.5], [35, 46], [50, 50]])
+        def profile(along):
+            pts = np.array([origin + v * direction for v in along])
+            return speed_profile(dict(row, trajectory=np.column_stack((np.arange(len(pts))*100, pts))))
+        np.testing.assert_allclose(profile([-30, 130, 90])['x'], [0, 100, np.nan, 100, 90])
+        np.testing.assert_allclose(profile([50, 50])['speed'], [0, 0])
+        for invalid in [profile([-30, -10]), profile([50]), speed_profile(dict(row, width=0))]:
+            self.assertTrue(invalid['issue'])
+            self.assertEqual(invalid['x'], [])
+
+    def test_speed_pages(self):
+        import app
+        import base64
+        import struct
+        from collections import OrderedDict
+        _, start, direction, _ = app.task_geometry(100, 20)
+        points = np.column_stack(([0, 100], [start - direction, start + 101*direction]))
+        rows = [dict(participant='001', source='session.csv', line=i+2, n=max(1,i), attempt=str(i+1),
+                     startedAtIso=f'2026-10-01T12:00:{i:02}Z', phase='practice' if i<9 else 'post',
+                     condition='C1' if i<9 else 'C2', success=i!=1, countedAsTrial=i!=1,
+                     errorType='deviation' if i==8 else 'none', deviationTimes=[(10, 30), (60, 70)] if i<8 or i==10 else [],
+                     amplitude=100, width=20, experimentMode='main', trajectory=points)
+                for i in range(11)]
+        rows[1]['trajectory'] = points[:1]
+        data = dict(participant='001', phase='practice', revision=app.REVISION)
+        with patch.object(app, 'ROWS', [dict(rows[0], participant='002', deviationTimes=[]), *reversed(rows)]), \
+                patch.object(app, 'RESULTS', OrderedDict()):
+            with patch.object(app, 'plot_speed', return_value=b'example'):
+                first = app.speed_page(data)
+                self.assertEqual((first['total'], len(first['cards']), len(first['pages'])), (8, 6, 2))
+                card = first['cards'][0]
+                self.assertEqual((card['events'], card['located']), (2, 2))
+                self.assertEqual([r['attempt'] for r in card['series']], ['1','2','3','4','5','6'])
+                self.assertTrue(card['series'][1]['issue'])
+                self.assertEqual(card['series'][0]['trial'], card['series'][1]['trial'])
+                second = app.speed_page(dict(data, page=2))
+                self.assertEqual([r['phase'] for r in second['cards'][0]['series']], ['practice']*3 + ['post']*2)
+                self.assertEqual(len(second['cards'][1]['series']), 4)
+            last = app.speed_page(dict(data, phase='post'))
+            only = last['cards'][0]
+            self.assertEqual([r['attempt'] for r in only['series']], ['11'])
+            names, images = app.RESULTS[last['token']]
+            self.assertIn('N10_attempt11_line12_next0', names['profileNames'][only['key']])
+            png = base64.b64decode(only['image'])
+            self.assertEqual(png, images[only['key']])
+            self.assertEqual(struct.unpack('>II',png[16:24]), (1600, 1000))
+            self.assertEqual(app.speed_page(dict(data, participant='002'))['cards'], [])
+            rows[-1]['trajectory'] = points[:1]
+            missing = app.speed_page(dict(data, phase='post'))
+            self.assertIsNone(missing['cards'][0]['image'])
+            self.assertIsNone(missing['token'])
+            for changes in [dict(page=3), dict(page=0), dict(page=True), dict(phase='other'),
+                            dict(participant='999'), dict(revision='old')]:
+                with self.assertRaises(ValueError):
+                    app.speed_page(data | changes)
+
+    def test_replay_windows(self):
+        import app
+        points = np.array([[0, 10, 20], [10, 12, 22], [10, 14, 24], [30, 20, 30]])
+        rows = [dict(participant='001', source='session.csv', line=i+1,
+                     startedAtIso=f'2026-10-01T12:00:0{i}Z', n=n, attempt=str(i),
+                     phase='practice' if i < 5 else 'post', condition='C1' if i < 5 else 'C2',
+                     success=i not in (1, 3, 7, 8), countedAsTrial=i != 3, errorType='none',
+                     deviationTimes=[(10, 20)] if i in (2, 3) else [],
+                     amplitude=675, width=70, experimentMode='main',
+                     mtMs={'MT': None if i in (3, 6) else 50}, coreMtMs={'MT': None},
+                     trajectory=np.empty((0, 3)) if i == 6 else points)
+                for i, n in enumerate([1, 2, 3, 3, 1, 2, 3, 4], 1)]
+        rows = [dict(rows[0], participant='002'), *reversed(rows)]
+        data = dict(revision=app.REVISION, participant='001', criterion='failure')
+        with patch.object(app, 'ROWS', rows):
+            anchors = app.replay_catalog(data)['anchors']
+            self.assertEqual([(r['attempt'], r['following']) for r in anchors],
+                             [('1', 5), ('3', 5), ('7', 1), ('8', 0)])
+            clip = app.replay_clip(dict(data, anchor=anchors[0]['id']))
+            sequence = [clip['origin'], *clip['trials']]
+            self.assertEqual([r['attempt'] for r in sequence], ['1', '2', '3', '4', '5', '6'])
+            self.assertEqual(clip['origin']['points'], [[0, 10, 20], [10, 14, 24], [30, 20, 30]])
+            self.assertEqual(clip['origin']['geometry']['width'], 70)
+            self.assertEqual(clip['origin']['span'], 50)
+            retry = clip['trials'][1]
+            self.assertEqual(retry['points'], [[0, 10, 20], [10, 14, 24], [30, 20, 30]])
+            self.assertFalse(retry['counted'])
+            self.assertEqual(retry['span'], 30)
+            self.assertEqual(clip['trials'][0]['span'], 50)
+            self.assertEqual(clip['trials'][-1]['span'], 0)
+            self.assertEqual(clip['trials'][-1]['phase'], 'post')
+            last_clip = app.replay_clip(dict(data, anchor=anchors[-1]['id']))
+            self.assertEqual(last_clip['origin']['attempt'], '8')
+            self.assertTrue(last_clip['origin']['points'])
+            self.assertEqual(last_clip['trials'], [])
+            events = app.replay_catalog(dict(data, criterion='deviation'))['anchors']
+            self.assertEqual([(r['attempt'], r['success']) for r in events], [('2', True), ('3', False)])
+            deviation = app.replay_clip(dict(data, criterion='deviation', anchor=events[0]['id']))
+            self.assertTrue(deviation['origin']['success'])
+            self.assertEqual(deviation['origin']['events'], [(10, 20)])
+            self.assertFalse(deviation['trials'][0]['success'])
+            for changes in [dict(participant='002'), dict(criterion='deviation'), dict(revision='old')]:
+                with self.assertRaises(ValueError):
+                    app.replay_clip(dict(data, anchor=anchors[0]['id']) | changes)
+            rows[1]['startedAtIso'] = 'missing'
+            self.assertTrue(app.replay_catalog(data)['note'])
+            rows[1]['source'] = 'second.csv'
+            with self.assertRaises(ValueError):
+                app.replay_catalog(data)
+
+    def test_save_replay(self):
+        import app
+        import io
+        import tempfile
+        from pathlib import Path
+        origin = dict(participant='001', phase='practice', condition='C2', n=12, attempt='14')
+        header = bytes.fromhex('000000186674797069736f6d')
+        with tempfile.TemporaryDirectory() as folder, patch.object(app, 'ROOT', Path(folder)), \
+                patch.object(app, 'replay_window', return_value=(origin, [origin])):
+            data = dict(criterion='failure')
+            path = Path(app.save_replay(data, 'video/mp4', io.BytesIO(header), len(header))['path'])
+            self.assertIn('P001_failure_practice_C2_N12_attempt14_with-origin_next1_', path.name)
+            self.assertEqual(path.read_bytes(), header)
+            with self.assertRaises(ValueError):
+                app.save_replay(data, 'video/mp4', io.BytesIO(header), len(header) + 1)
+            with self.assertRaises(ValueError):
+                app.save_replay(data, 'video/quicktime', io.BytesIO(header), len(header))
+            self.assertEqual(list(path.parent.iterdir()), [path])
+            mov_header = header[:8] + b'qt  '
+            with patch.object(app, 'replay_window', return_value=(origin, [])):
+                mov = Path(app.save_replay(data, 'video/quicktime', io.BytesIO(mov_header), len(mov_header))['path'])
+            self.assertIn('with-origin_next0_', mov.name)
+            self.assertEqual((mov.suffix, mov.read_bytes()), ('.mov', mov_header))
+
     def test_task_geometry(self):
         from app import task_geometry
         size, origin, direction, normal = task_geometry(675, 70)
