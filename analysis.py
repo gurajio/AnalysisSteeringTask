@@ -10,6 +10,7 @@ from scipy.optimize import least_squares
 BOUNDARY_WINDOWS = ((96, 105), (196, 205), (296, 305))
 CORE_A = {'C1': 84., 'C2': 253., 'C3': 315.}
 MT_OUTLIERS = ('none', 'trial3sd', 'curve3sd', 'trial1_5sd', 'curve1_5sd')
+DEVIATION_MODES = ('scoped', 'all', 'except_deviation')
 REGRESSION_MODELS = {
     'power_rate': dict(title='べき乗則と習熟率', plotTitle='Power law and learning rate', formula='T̄(N) = aN^b,  b = log(r) / log(2)', parameters=('a', 'b', 'r')),
     'asymptotic_power': dict(title='終端値付きべき乗則', plotTitle='Asymptotic power law', formula='T(n) = a + bn^(-c)', parameters=('a', 'b', 'c')),
@@ -174,9 +175,18 @@ def load_rows(folder):
                     entry, exit_time = number(raw['coreEntryMs']), number(raw['coreExitMs'])
                     region = event_region(events, entry, exit_time)
                     mt, core_mt = number(raw['mtMs']), number(raw['coreMtMs'])
-                    core = clip_points(points, entry, exit_time)
-                    deviation = raw['errorType'] == 'deviation'
+                    core_end = exit_time
+                    near_goal = raw['errorType'] == 'near_goal_pointerup'
+                    if near_goal:
+                        mt = float(points[-1, 0]) if len(points) else None
+                        if core_end is None:
+                            core_end = mt
+                        core_mt = core_end - entry if entry is not None and core_end is not None else None
+                    core = clip_points(points, entry, core_end)
+                    deviation = near_goal or raw['errorType'] == 'deviation'
                     core_error = None if deviation and region in ('unknown', 'none') else int(deviation and region in ('inside', 'both'))
+                    if near_goal:
+                        core_error = 1
                     rows.append(dict(participant=raw['participantId'], phase=raw['phase'], condition=raw['conditionId'],
                                      n=n, success=raw['success'].lower() == 'true',
                                      countedAsTrial=raw['countedAsTrial'].lower() == 'true', coreExitMs=exit_time,
@@ -466,6 +476,9 @@ def analyze(rows, options, include_fits=True, observations=None):
     start, end = trial_range(options)
     model = options.get('curveModel', 'shifted')
     a_bound = options.get('aBound', 'nonnegative')
+    deviation_mode = options.get('deviationMode', 'scoped')
+    if deviation_mode not in DEVIATION_MODES:
+        raise ValueError('逸脱試行の除外方式が不正です')
     if a_bound not in ('nonnegative', 'free', 'fixed_core'):
         raise ValueError('Aの制約が不正です')
     if model not in ('shifted', 'power'):
@@ -479,12 +492,10 @@ def analyze(rows, options, include_fits=True, observations=None):
         reasons = []
         if options['exclude'] and not row['countedAsTrial']:
             reasons.append('countedAsTrial=false')
-        if options['exclude'] and row['coreExitMs'] is None:
+        if options['exclude'] and row['coreExitMs'] is None and row['errorType'] != 'near_goal_pointerup':
             reasons.append('coreExitMs欠損')
         if row['errorType'] in ('excessive_deviation', 'pointerup_mid_path'):
             reasons.append(row['errorType'])
-        if row['errorType'] == 'near_goal_pointerup' and row['coreExitMs'] is None:
-            reasons.append('near_goal_pointerup（core未通過）')
         if options.get('excludeBoundaryTrials', False) and boundary_trial(row['n']):
             reasons.append('100・200・300試行周辺10試行')
         if reasons:
@@ -516,7 +527,7 @@ def analyze(rows, options, include_fits=True, observations=None):
     for row in er_rows:
         key = (row['condition'], row['participant'])
         groups[key].append(row)
-        if options.get('excludeDeviation', False) and row[scope]['ER'] == 1:
+        if options.get('excludeDeviation', False) and deviation_mode != 'except_deviation' and row[scope]['ER'] == 1:
             excluded.append(dict(participant=row['participant'], condition=row['condition'], n=row['n'],
                                  attempt=row['attempt'], source=row['source'], line=row['line'],
                                  reason='選択区間の逸脱（ER以外から除外）'))

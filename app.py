@@ -25,7 +25,7 @@ import matplotlib
 matplotlib.use('Agg')
 from matplotlib.figure import Figure
 from matplotlib.patches import Polygon
-from analysis import MT_OUTLIERS, analyze, analyze_regressions, load_rows, trial_range
+from analysis import DEVIATION_MODES, MT_OUTLIERS, analyze, analyze_regressions, load_rows, trial_range
 from analysis import speed_profile, task_geometry, unique_times
 
 ROWS = []
@@ -452,6 +452,7 @@ def validate(data):
     start, end = trial_range(data)
     data = dict(data, trialStart=start, trialEnd=end,
                 excludeDeviation=data.get('excludeDeviation', False),
+                deviationMode=data.get('deviationMode', 'scoped'),
                 excludeBoundaryTrials=data.get('excludeBoundaryTrials', False),
                 mtOutlier=data.get('mtOutlier', 'none'), curveModel=data.get('curveModel', 'shifted'),
                 aBound=data.get('aBound', 'nonnegative'))
@@ -468,12 +469,14 @@ def validate(data):
         raise ValueError('除外設定が不正です')
     if data.get('mtOutlier') not in MT_OUTLIERS:
         raise ValueError('MT外れ値除外の設定が不正です')
+    if data['deviationMode'] not in DEVIATION_MODES:
+        raise ValueError('逸脱試行の除外方式が不正です')
     for key in ('participants', 'conditions'):
         if not isinstance(data.get(key), list) or any(v not in meta[key] for v in data[key]):
             raise ValueError('選択が不正です')
         data[key] = sorted(set(data[key]))
     return {k: data[k] for k in ('scope', 'phase', 'mode', 'bin', 'exclude', 'excludeDeviation', 'excludeBoundaryTrials', 'mtOutlier', 'curveModel', 'aBound',
-                                  'participants', 'conditions', 'trialStart', 'trialEnd')}
+                                  'participants', 'conditions', 'trialStart', 'trialEnd', 'deviationMode')}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -604,6 +607,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self.respond(200, dict(path=str(path)))
                 boundary = 'boundary-excluded' if options['excludeBoundaryTrials'] else 'boundary-kept'
                 deviation = 'dev-excl' if options.get('excludeDeviation') else 'dev-incl'
+                if options.get('excludeDeviation') and options['deviationMode'] != 'scoped':
+                    deviation = 'dev-' + options['deviationMode']
                 if key == 'trend_IP':
                     key_name = 'trend_IP_coreMtMs_nominalID_ms'
                 else:

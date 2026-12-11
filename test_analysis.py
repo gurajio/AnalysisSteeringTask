@@ -94,10 +94,10 @@ class AnalysisTests(unittest.TestCase):
         rows.extend([dict(rows[0], errorType='excessive_deviation'),
                      dict(rows[1], coreExitMs=None)])
         result = analyze(rows, options)
-        self.assertEqual(result['included'], 2)
-        self.assertEqual(result['erIncluded'], 2)
+        self.assertEqual(result['included'], 3)
+        self.assertEqual(result['erIncluded'], 3)
         self.assertEqual({r['category']: r['er'] for r in result['errorReport']},
-                         dict(none=1, near_goal_with_exit=1, near_goal_missing=0,
+                         dict(none=1, near_goal_with_exit=1, near_goal_missing=1,
                               excessive_deviation=0, pointerup_mid_path=0))
 
     def test_core_ip_units(self):
@@ -192,6 +192,33 @@ class AnalysisTests(unittest.TestCase):
         self.assertIsNone(full['summary'][0]['MT'])
         self.assertEqual(full['summary'][0]['ER'], 100)
         self.assertEqual(full['series'][0]['ER'], [100])
+
+    def test_deviation_modes_by_error_type(self):
+        cases = [('none', 'none'), ('deviation', 'inside'), ('deviation', 'outside'),
+                 ('near_goal_pointerup', 'none'), ('excessive_deviation', 'inside'),
+                 ('pointerup_mid_path', 'none')]
+        rows = [dict(participant='001', condition='C2', phase='practice', n=n, attempt=n,
+                     source='test.csv', line=n, countedAsTrial=True, coreExitMs=100,
+                     errorType=error, region=region,
+                     coreMtMs=dict(MT=n, TPe=n, ER=int(error == 'near_goal_pointerup' or (error == 'deviation' and region == 'inside'))),
+                     mtMs=dict(MT=n, TPe=n, ER=int(error in ('deviation', 'near_goal_pointerup'))))
+                for n, (error, region) in enumerate(cases, 1)]
+        for scope, err_count, all_kept in [('coreMtMs', 2, [1, 3]), ('mtMs', 3, [1])]:
+            for enabled, mode, kept in [(True, 'all', all_kept), (True, 'except_deviation', [1, 2, 3, 4]),
+                                        (False, 'all', [1, 2, 3, 4]), (False, 'except_deviation', [1, 2, 3, 4])]:
+                with self.subTest(scope=scope, enabled=enabled, mode=mode):
+                    options = dict(scope=scope, phase='practice', mode='mean', bin=10, exclude=True,
+                                   participants=['001'], conditions=['C2'], excludeDeviation=enabled, deviationMode=mode)
+                    result = analyze(rows, options)
+                    for fit in (result['fits'][0], result['inverseFits'][0]):
+                        self.assertEqual(fit['observedX'], kept)
+                    self.assertEqual(result['included'], len(kept))
+                    self.assertEqual(result['erIncluded'], 4)
+                    self.assertEqual(result['errorCount'], err_count)
+                    self.assertEqual(result['summary'][0]['ER'], 100 * err_count / 4)
+                    report = {r['category']: r['other'] for r in result['errorReport']}
+                    self.assertEqual(report['near_goal_with_exit'], int(4 in kept))
+                    self.assertEqual(report['deviation'], sum(n in kept for n in (2, 3)))
 
     def test_missing_er_is_not_zero(self):
         self.assertIsNone(aggregate([{'coreMtMs': {'ER': None}}], 'ER', 'coreMtMs'))
@@ -721,7 +748,25 @@ class TrajectoryTests(unittest.TestCase):
                 writer = csv.DictWriter(stream, fieldnames=raw.keys())
                 writer.writeheader()
                 writer.writerow(raw)
-            row = load_rows(folder)[0]
+                for n, changes in enumerate([{}, dict(coreExitMs=''), dict(coreExitMs='', trajectory='[]')], 2):
+                    writer.writerow(dict(raw, errorType='near_goal_pointerup', countedAsTrial='true',
+                                         attemptNumber=str(n), mtMs='90', **changes))
+            row, passed, unfinished, empty = load_rows(folder)
+        for release in (passed, unfinished, empty):
+            self.assertEqual([release[scope]['ER'] for scope in ('coreMtMs', 'mtMs')], [1, 1])
+            self.assertEqual(release['errorType'], 'near_goal_pointerup')
+        self.assertEqual(passed['mtMs']['MT'], 20)
+        self.assertEqual(passed['coreMtMs']['MT'], 10)
+        self.assertEqual(unfinished['coreMtMs']['MT'], 15)
+        self.assertIsNone(unfinished['coreExitMs'])
+        self.assertEqual(unfinished['coreTrajectory'][-1, 0], 20)
+        self.assertAlmostEqual(unfinished['coreMtMs']['TPe'], trajectory_metrics(unfinished['coreTrajectory'], 15))
+        self.assertIsNone(empty['coreMtMs']['MT'])
+        self.assertIsNone(empty['mtMs']['MT'])
+        opts = dict(scope='coreMtMs', phase='practice', mode='mean', bin=10, exclude=True,
+                    participants=['001'], conditions=['C1'])
+        result = analyze([passed, unfinished, empty], opts)
+        self.assertEqual((result['errorCount'], result['erIncluded'], result['included']), (3, 3, 3))
         self.assertEqual(row['participant'], '001')
         self.assertEqual(len(row['trajectory']), 4)
         np.testing.assert_allclose(row['coreTrajectory'], [[5, 6, 6], [10, 12, 12], [15, 16, 16]])
