@@ -26,13 +26,14 @@ matplotlib.use('Agg')
 from matplotlib.figure import Figure
 from matplotlib.patches import Polygon
 from analysis import DEVIATION_MODES, MT_OUTLIERS, analyze, analyze_regressions, load_rows, trial_range
-from analysis import speed_profile, task_geometry, unique_times
+from break_regression import analyze_breaks
+from analysis import following_mean, speed_profile, task_geometry, unique_times
 
 ROWS = []
 REVISION = secrets.token_hex(16)
 RESULTS = OrderedDict()
 COLORS = {}
-CONDITION_COLORS = {'C1': '#1f77b4', 'C2': '#ff7f0e', 'C3': '#2ca02c'}
+CONDITION_COLORS = {'C1': '#1f77b4', 'C2': '#ff7f0e', 'C3': '#2ca02c', 'C2+C3': '#7651a6'}
 PROFILE_PAGE_SIZE = 6
 
 
@@ -150,7 +151,8 @@ def plot_regression(result, model):
         ax.scatter(fit['observedX'], fit['observedY'], s=10, alpha=.3, color=color)
         if fit['ok']:
             ax.plot(fit['x'], fit['y'], color=color,
-                    linestyle=styles[conditions.index(fit['condition']) % len(styles)], label=label)
+                    linestyle='-.' if fit['condition'] == 'C2+C3' else styles[conditions.index(fit['condition']) % len(styles)],
+                    label=label)
     start, end = trial_range(options)
     if start > 1 or end is not None:
         last = end if end is not None else max([start] + [x for fit in result['regressionFits'][model] for x in fit['observedX']])
@@ -259,7 +261,7 @@ def replay_clip(data):
     return dict(origin=replay_trial(origin), trials=[replay_trial(row) for row in rows])
 
 
-def plot_speed(rows, curves):
+def plot_speed(rows, curves, mean=None):
     origin = rows[0]
     colors = ['#b43542', '#3b719a', '#518978', '#a7793a', '#766994', '#596875']
     styles = ['-', '-', '--', '-.', ':', (0, (5, 2))]
@@ -279,10 +281,14 @@ def plot_speed(rows, curves):
                 label += f" {row['phase']}/{row['condition']}"
             if curve['issue']:
                 continue
-            ax.plot(curve['x'], curve['speed'], color=colors[i], linestyle=styles[i],
+            color = '#888888' if mean is not None and i else colors[i]
+            ax.plot(curve['x'], curve['speed'], color=color, linestyle=styles[i],
                     marker='.', markersize=1.8, linewidth=1.55 if i == 0 else .95,
                     alpha=.95 if i == 0 else .78, zorder=5 if i == 0 else 3, label=label)
-        ax.set(xlim=(0, 100), xlabel='core経路進捗（%）', ylabel='カーソル速度（px/s）')
+        if mean is not None and np.isfinite(mean).any():
+            ax.stairs(mean, np.arange(101), baseline=None, color='#1765b2', linewidth=1.8,
+                      zorder=6, label='後続試行の平均（1%幅）')
+        ax.set(xlim=(0, 100), xlabel='全経路進捗（%）', ylabel='カーソル速度（px/s）')
         ax.set_ylim(bottom=0, top=max(ax.get_ylim()[1], 1))
         ax.set_xticks(range(0, 101, 10))
         ax.spines[['right', 'top']].set_visible(False)
@@ -290,16 +296,16 @@ def plot_speed(rows, curves):
         ax.set_title(f"P{origin['participant']}  {origin['phase']} / {origin['condition']}    "
                      f"逸脱試行 {origin['n']}（試み{origin['attempt']}）", loc='left', fontsize=14)
         ax.legend(loc='upper center', bbox_to_anchor=(.5, -.17), ncol=3, fontsize=8, frameon=False)
-        note = '0%＝core入口、100%＝core出口。薄い赤帯は起点試行の逸脱中に通過した位置。'
+        note = '0%＝開始境界、100%＝ゴール境界。薄い赤帯は起点試行の逸脱中に通過した位置。'
         if len({(r['phase'], r['condition'], r['amplitude'], r['width'], r['experimentMode']) for r in rows}) > 1:
-            note += '\nフェーズ・条件・通路のいずれかが異なる試みを含みます。各試行のcoreを基準に表示。'
+            note += '\nフェーズ・条件・通路のいずれかが異なる試みを含みます。各試行の開始・ゴール境界を基準に表示。'
         fig.supxlabel(note, fontsize=8)
         stream = io.BytesIO()
         fig.savefig(stream, format='png', dpi=200)
     return stream.getvalue()
 
 
-def speed_page(data):
+def speed_page(data, with_mean=False):
     phase, page = data.get('phase'), data.get('page', 1)
     if phase not in ('practice', 'post') or type(page) is not int or page < 1:
         raise ValueError('起点のphaseまたはページ番号が不正です')
@@ -315,7 +321,7 @@ def speed_page(data):
         rows = [r for _, r in window]
         for key, row in window:
             if key not in profiles:
-                profiles[key] = speed_profile(row)
+                profiles[key] = speed_profile(row, with_bins=with_mean)
         curves = [profiles[key] for key, _ in window]
         series = [dict(replay_label(r), amplitude=r['amplitude'], width=r['width'], mode=r['experimentMode'],
                        issue=c['issue']) for r, c in zip(rows, curves)]
@@ -323,11 +329,18 @@ def speed_page(data):
         key = f'profile_{window[0][0]}'
         card = dict(key=key, series=series, events=len(origin['deviationTimes']), located=len(curves[0]['bands']),
                     image=None)
+        mean = None
+        if with_mean:
+            mean, counts = following_mean(curves[1:])
+            card['counts'] = counts.tolist()
+            card['anchor'] = window[0][0]
         if any(c['issue'] is None for c in curves):
-            png = plot_speed(rows, curves)
+            png = plot_speed(rows, curves, mean)
             images[key] = png
-            names[key] = (f"speed_core-progress_P{origin['participant']}_{phase}_{origin['condition']}_"
+            names[key] = (f"speed_full-progress_P{origin['participant']}_{phase}_{origin['condition']}_"
                           f"N{origin['n']}_attempt{origin['attempt']}_line{origin['line']}_next{len(rows)-1}")
+            if with_mean:
+                names[key] += '_mean_1pct'
             card['image'] = base64.b64encode(png).decode()
         cards.append(card)
     token = None
@@ -504,15 +517,15 @@ class Handler(BaseHTTPRequestHandler):
             self.respond(200, (ROOT / 'index.html').read_bytes(), 'text/html; charset=utf-8')
         elif self.path == '/error-report.js':
             self.respond(200, (ROOT / 'error-report.js').read_bytes(), 'text/javascript; charset=utf-8')
-        elif self.path == '/regression':
+        elif self.path in ('/regression', '/break-regression'):
             self.respond(200, (ROOT / 'regression.html').read_bytes(), 'text/html; charset=utf-8')
         elif self.path == '/trajectory':
             self.respond(200, (ROOT / 'trajectory.html').read_bytes(), 'text/html; charset=utf-8')
         elif self.path == '/replay':
             self.respond(200, (ROOT / 'replay.html').read_bytes(), 'text/html; charset=utf-8')
-        elif self.path == '/speed-profiles':
+        elif self.path in ('/speed-profiles', '/deviation-speed'):
             self.respond(200, (ROOT / 'speed-profiles.html').read_bytes(), 'text/html; charset=utf-8')
-        elif self.path in ('/replay.js', '/replay-video.js'):
+        elif self.path in ('/replay.js', '/replay-video.js', '/break-regression.js'):
             self.respond(200, (ROOT / self.path[1:]).read_bytes(), 'text/javascript; charset=utf-8')
         elif self.path == '/api/meta':
             self.respond(200, metadata())
@@ -548,8 +561,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.respond(200, replay_catalog(data))
             if self.path == '/api/replay':
                 return self.respond(200, replay_clip(data))
-            if self.path == '/api/speed-profiles':
-                return self.respond(200, speed_page(data))
+            if self.path in ('/api/speed-profiles', '/api/deviation-speed'):
+                return self.respond(200, speed_page(data, with_mean=self.path == '/api/deviation-speed'))
             if self.path == '/api/trajectory':
                 png, missing = plot_trajectory(data)
                 token = secrets.token_hex(16)
@@ -572,12 +585,23 @@ class Handler(BaseHTTPRequestHandler):
                 result['token'] = token
                 result['charts'] = {k: base64.b64encode(v).decode() for k, v in charts.items()}
                 return self.respond(200, result)
-            if self.path == '/api/regression':
+            if self.path in ('/api/regression', '/api/break-regression'):
                 options = validate(data)
                 options['regressionMetric'] = data.get('regressionMetric', 'MT')
-                result = analyze_regressions(ROWS, options)
-                charts = ({f'regression_{key}': plot_regression(result, key) for key in result['regressionFits']}
-                          if options['phase'] == 'practice' else {})
+                if self.path == '/api/break-regression':
+                    options['regressionMetric'] = 'MT'
+                    result = analyze_breaks(ROWS, options)
+                    charts = {}
+                    for key, fits in result['regressionFits'].items():
+                        if any(fit['ok'] for fit in fits):
+                            charts['break_' + key] = plot_regression(result, key)
+                        for fit in fits:
+                            for field in ('observedX', 'observedY', 'x', 'y'):
+                                fit.pop(field, None)
+                else:
+                    result = analyze_regressions(ROWS, options)
+                    charts = ({f'regression_{key}': plot_regression(result, key) for key in result['regressionFits']}
+                              if options['phase'] == 'practice' else {})
                 token = secrets.token_hex(16)
                 RESULTS[token] = (options, charts)
                 while len(RESULTS) > 4:

@@ -51,7 +51,28 @@ def task_geometry(amplitude, width):
     return size, size / 2 - direction * amplitude / 2, direction, np.array([.5, np.sqrt(3) / 2])
 
 
-def speed_profile(row):
+# Snap projection roundoff at integer boundaries before allocating segment time.
+def bin_speeds(progress, seconds, speeds):
+    nearest = np.rint(progress)
+    progress = np.where(np.abs(progress - nearest) <= 1e-10, nearest, progress)
+    low = np.minimum(progress[:-1], progress[1:])
+    high = np.maximum(progress[:-1], progress[1:])
+    span = high - low
+    stationary = span == 0
+    result = np.full(100, np.nan)
+    for i in range(100):
+        overlap = np.maximum(0, np.minimum(high, i + 1) - np.maximum(low, i))
+        fraction = np.divide(overlap, span, out=np.zeros_like(overlap), where=~stationary)
+        inside = (low >= i) & ((low < i + 1) | ((i == 99) & (low == 100)))
+        fraction[stationary & inside] = 1
+        duration = seconds * fraction
+        total = duration.sum()
+        if total > 0:
+            result[i] = np.dot(duration, speeds) / total
+    return result
+
+
+def speed_profile(row, with_bins=False):
     try:
         _, start, direction, _ = task_geometry(row['amplitude'], row['width'])
     except ValueError as exc:
@@ -60,9 +81,10 @@ def speed_profile(row):
     if len(points) < 2:
         return dict(x=[], speed=[], bands=[], issue='異なる時刻の軌跡点が2点未満')
     time, coords = points[:, 0], points[:, 1:3]
-    progress = ((coords - start) @ direction) * (100 / row['amplitude'])
+    progress = (((coords - start) @ direction) + 100) * (100 / (row['amplitude'] + 200))
     delta = np.diff(coords, axis=0)
-    speeds = np.hypot(delta[:, 0], delta[:, 1]) / (np.diff(time) / 1000)
+    seconds = np.diff(time) / 1000
+    speeds = np.hypot(delta[:, 0], delta[:, 1]) / seconds
     if not np.isfinite(progress).all() or not np.isfinite(speeds).all():
         return dict(x=[], speed=[], bands=[], issue='進捗または速度を有限値で算出できません')
     left, right = progress[:-1], progress[1:]
@@ -87,7 +109,20 @@ def speed_profile(row):
         lo, hi = max(0., positions.min()), min(100., positions.max())
         if lo <= hi:
             bands.append((lo, hi))
-    return dict(x=x, speed=y, bands=bands, issue=None if x else 'core内に速度を算出できる軌跡区間がありません')
+    profile = dict(x=x, speed=y, bands=bands, issue=None if x else '開始・ゴール境界間に速度を算出できる軌跡区間がありません')
+    if with_bins and x:
+        profile['bins'] = bin_speeds(progress, seconds, speeds)
+    return profile
+
+
+def following_mean(curves):
+    bins = [c['bins'] for c in curves if 'bins' in c]
+    mean = np.full(100, np.nan)
+    if not bins:
+        return mean, np.zeros(100, dtype=int)
+    counts = np.isfinite(bins).sum(axis=0)
+    np.divide(np.nansum(bins, axis=0), counts, out=mean, where=counts > 0)
+    return mean, counts
 
 
 def clip_points(points, start, end):
@@ -472,7 +507,8 @@ def trial_observations(active, scope, metric, inverse=False):
     return x, [average(per_n[n]) for n in x]
 
 
-def analyze(rows, options, include_fits=True, observations=None):
+def analyze(rows, options, include_fits=True, observations=None, observation_metric='TPe',
+            include_c2_c3=False):
     start, end = trial_range(options)
     model = options.get('curveModel', 'shifted')
     a_bound = options.get('aBound', 'nonnegative')
@@ -567,7 +603,7 @@ def analyze(rows, options, include_fits=True, observations=None):
                         line[metric + 'Participants'].append(sum(v is not None for v in values))
             series.append(line)
             if observations is not None and phase == 'practice':
-                x, y = trial_observations(performance, scope, 'TPe', inverse=True)
+                x, y = trial_observations(performance, scope, observation_metric, inverse=observation_metric == 'TPe')
                 observations.append(dict(condition=condition, participant=label, observedX=x, observedY=y))
             if include_fits and phase == 'practice':
                 for metric, target in [('MT', fits), ('TPe', inverse_fits)]:
@@ -576,6 +612,16 @@ def analyze(rows, options, include_fits=True, observations=None):
                                        **fit_curve(x, y, unit_scale=1000 if metric == 'TPe' else 1, model=model,
                                                    a_bound='nonnegative' if a_bound == 'fixed_core' else a_bound,
                                                    fixed_a=fixed_core_a(condition, scope, a_bound) if metric == 'MT' else None)))
+    if include_c2_c3 and observations is not None and mode == 'mean' and phase == 'practice' and included:
+        participants = defaultdict(list)
+        available = set()
+        for row in included:
+            if row['condition'] in ('C2', 'C3') and row[scope][observation_metric] is not None:
+                participants[row['participant']].append(row)
+                available.add(row['condition'])
+        if available == {'C2', 'C3'}:
+            x, y = trial_observations(participants, scope, observation_metric, inverse=observation_metric == 'TPe')
+            observations.append(dict(condition='C2+C3', participant='Mean', observedX=x, observedY=y))
     regions = {key: sum(r['region'] == key for r in er_rows if r['errorType'] == 'deviation')
                for key in ('inside', 'outside', 'both', 'unknown', 'none')}
     missing = {metric: sum(r[scope][metric] is None for r in (er_rows if metric == 'ER' else included)) for metric in ('MT', 'ER', 'TPe')}

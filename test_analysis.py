@@ -3,6 +3,7 @@ import unittest
 from unittest.mock import patch
 
 import numpy as np
+import break_regression as br
 from analysis import REGRESSION_MODELS, aggregate, analyze, analyze_regressions, clip_points, core_ip, curve, event_region, fit_curve, fit_regression_model, mt_outliers, regression_value, trajectory_metrics, trial_range
 
 
@@ -554,10 +555,11 @@ class AnalysisTests(unittest.TestCase):
 
 
 class TrajectoryTests(unittest.TestCase):
-    def test_core_speed_profile(self):
+    def test_full_speed_profile(self):
         from analysis import speed_profile, task_geometry
         _, origin, direction, normal = task_geometry(100, 20)
-        coords = [origin + along * direction + across * normal for along, across in
+        start = origin - 100 * direction
+        coords = [start + 3 * (along * direction + across * normal) for along, across in
                   [(-20, 0), (5, 99), (20, 0), (50, 40), (30, 40), (-10, 40), (-20, 40), (20, 40)]]
         row = dict(amplitude=100, width=20, coreExitMs=None,
                    trajectory=np.column_stack(([0, 10, 10, 30, 50, 60, 100, 110], coords)),
@@ -565,17 +567,33 @@ class TrajectoryTests(unittest.TestCase):
         result = speed_profile(row)
         self.assertIsNone(result['issue'])
         np.testing.assert_allclose(result['x'], [0, 20, 20, 50, 50, 30, 30, 0, np.nan, 0, 20], atol=1e-8)
-        np.testing.assert_allclose(result['speed'], [4000, 4000, 2500, 2500, 1000, 1000, 4000, 4000,
-                                                     np.nan, 4000, 4000])
+        np.testing.assert_allclose(result['speed'], [12000, 12000, 7500, 7500, 3000, 3000, 12000, 12000,
+                                                     np.nan, 12000, 12000])
         np.testing.assert_allclose(result['bands'], [[4, 27.5], [35, 46], [50, 50]])
         def profile(along):
             pts = np.array([origin + v * direction for v in along])
             return speed_profile(dict(row, trajectory=np.column_stack((np.arange(len(pts))*100, pts))))
-        np.testing.assert_allclose(profile([-30, 130, 90])['x'], [0, 100, np.nan, 100, 90])
+        np.testing.assert_allclose(profile([-130, 230, 80])['x'], [0, 100, np.nan, 100, 60])
+        np.testing.assert_allclose(profile([-100, 0, 100, 200])['x'], [0, 100/3, 100/3, 200/3, 200/3, 100], atol=1e-8)
         np.testing.assert_allclose(profile([50, 50])['speed'], [0, 0])
-        for invalid in [profile([-30, -10]), profile([50]), speed_profile(dict(row, width=0))]:
+        for invalid in [profile([-130, -110]), profile([50]), speed_profile(dict(row, width=0))]:
             self.assertTrue(invalid['issue'])
             self.assertEqual(invalid['x'], [])
+
+    def test_progress_bin_mean(self):
+        from analysis import bin_speeds, following_mean
+        progress = np.array([-1., 1.5, .5, .5, .5])
+        first = bin_speeds(progress, np.array([2.5, 2., 1., 1.]), np.array([10., 20., 0., 8.]))
+        np.testing.assert_allclose(first[:2], [(10 + 20 + 8) / 4, (5 + 20) / 1.5])
+        self.assertTrue(np.isnan(first[2:]).all())
+        second = bin_speeds(np.array([1., 1., 2.]), np.array([3., 1.]), np.array([0., 12.]))
+        mean, counts = following_mean([{'bins': first}, {'bins': second}, {'issue': 'missing'}])
+        np.testing.assert_array_equal(counts[:3], [1, 2, 0])
+        np.testing.assert_allclose(mean[:2], [first[0], (first[1] + 3) / 2])
+        self.assertTrue(np.isnan(mean[2:]).all())
+        boundary = bin_speeds(np.array([100., 100.]), np.array([2.]), np.array([7.]))
+        self.assertEqual(boundary[-1], 7.)
+        self.assertTrue(np.isnan(boundary[:-1]).all())
 
     def test_speed_pages(self):
         import app
@@ -583,7 +601,7 @@ class TrajectoryTests(unittest.TestCase):
         import struct
         from collections import OrderedDict
         _, start, direction, _ = app.task_geometry(100, 20)
-        points = np.column_stack(([0, 100], [start - direction, start + 101*direction]))
+        points = np.column_stack(([0, 100], [start - 101*direction, start + 201*direction]))
         rows = [dict(participant='001', source='session.csv', line=i+2, n=max(1,i), attempt=str(i+1),
                      startedAtIso=f'2026-10-01T12:00:{i:02}Z', phase='practice' if i<9 else 'post',
                      condition='C1' if i<9 else 'C2', success=i!=1, countedAsTrial=i!=1,
@@ -605,6 +623,19 @@ class TrajectoryTests(unittest.TestCase):
                 second = app.speed_page(dict(data, page=2))
                 self.assertEqual([r['phase'] for r in second['cards'][0]['series']], ['practice']*3 + ['post']*2)
                 self.assertEqual(len(second['cards'][1]['series']), 4)
+                mean_page = app.speed_page(data, with_mean=True)
+                anchor = mean_page['cards'][0]['anchor']
+                first_row, followers = app.replay_window(dict(data, anchor=anchor, criterion='deviation'))
+                self.assertEqual([r['attempt'] for r in [first_row, *followers]], [r['attempt'] for r in card['series']])
+                self.assertEqual(mean_page['cards'][0]['counts'], [4]*100)
+                self.assertNotIn('counts', card)
+            rendered = app.speed_page(dict(data, page=2), with_mean=True)
+            names, images = app.RESULTS[rendered['token']]
+            for card in rendered['cards']:
+                self.assertEqual(card['counts'], [len(card['series'])-1]*100)
+                self.assertIn('mean_1pct', names['profileNames'][card['key']])
+                self.assertEqual(base64.b64decode(card['image']), images[card['key']])
+            self.assertEqual(app.speed_page(dict(data, phase='post'), with_mean=True)['cards'][0]['counts'], [0]*100)
             last = app.speed_page(dict(data, phase='post'))
             only = last['cards'][0]
             self.assertEqual([r['attempt'] for r in only['series']], ['11'])
@@ -770,6 +801,61 @@ class TrajectoryTests(unittest.TestCase):
         self.assertEqual(row['participant'], '001')
         self.assertEqual(len(row['trajectory']), 4)
         np.testing.assert_allclose(row['coreTrajectory'], [[5, 6, 6], [10, 12, 12], [15, 16, 16]])
+
+
+class BreakTests(unittest.TestCase):
+    def test_c2_c3_weighting(self):
+        data = [('001', 1, 100, 0), ('001', 1, 300, 0), ('002', 1, 400, 0),
+                ('003', 1, 900, 0), ('002', 2, 500, 1), ('003', 2, 700, 0), ('004', 1, 9000, 0)]
+        rows = [dict(participant=p, condition={'003':'C3', '004':'C1'}.get(p, 'C2'), phase='practice',
+                     n=n, countedAsTrial=True, coreExitMs=1000, source='sample', line=i+1,
+                     attempt=i+1, errorType='deviation' if er else 'none', region='inside' if er else 'none',
+                     coreMtMs=dict(MT=mt, TPe=1, ER=er, We=1))
+                for i,(p,n,mt,er) in enumerate(data)]
+        options = dict(scope='coreMtMs', phase='practice', mode='mean', bin=10, exclude=True,
+                       excludeDeviation=True, participants=['001','002','003','004'], conditions=['C1','C2','C3'])
+        obs = []
+        result = analyze(rows, options, include_fits=False, observations=obs,
+                         observation_metric='MT', include_c2_c3=True)
+        self.assertEqual([o['condition'] for o in obs], ['C1', 'C2', 'C3', 'C2+C3'])
+        self.assertEqual(obs[-1]['observedY'], [500, 700])
+        self.assertEqual(result['included'], 6)
+        self.assertEqual(len(result['summary']), 3)
+        obs.clear()
+        analyze(rows, dict(options, conditions=['C1','C2']), include_fits=False,
+                observations=obs, observation_metric='MT', include_c2_c3=True)
+        self.assertEqual([o['condition'] for o in obs], ['C1', 'C2'])
+
+    def test_resets(self):
+        n = np.array([1, 100, 101, 102, 200, 201, 301, 303])
+        self.assertEqual(len(set(br.MODELS)), 20)
+        for model in br.MODELS[2:]:
+            p = [100, 200, .002, .3, .2]
+            baseline = br.predict(n, (model[0], 'none', ''), p)
+            diff = br.predict(n, model, p) - baseline
+            scale = baseline if model[1] == 'mul' else baseline - 100 if model[1] == 'remaining' else np.ones(len(n))
+            np.testing.assert_allclose(diff[:2], 0)
+            np.testing.assert_allclose((diff / scale)[[2, 5, 6]], .3)
+            self.assertLess(diff[3], diff[2])
+
+    def test_step(self):
+        k = np.tile(np.arange(100), 3)
+        scale = np.arange(1, 301)
+        d, f = br.step_params(k, scale * (k < 7) * .4, scale)
+        self.assertEqual(f, 7)
+        self.assertAlmostEqual(d, .4)
+
+    def test_folds(self):
+        n = np.arange(1, 401)
+        y = br.predict(n, br.MODELS[2], [650, 350, .03, 120, .2])
+        with patch.object(br, 'fit_models', wraps=br.fit_models) as fit:
+            results, diag = br.compare(dict(observedX=n.tolist(), observedY=y.tolist()))
+        for i, call in enumerate(fit.call_args_list[1:], 1):
+            np.testing.assert_array_equal(call.args[0], n[(n-1)//100 != i])
+        self.assertEqual(fit.call_count, 4)
+        self.assertEqual(diag[0]['count'], [3] * 100)
+        self.assertLess(results['M3']['cv'], 1e-5)
+        self.assertEqual(list(results), [f'M{i}' for i in range(1, 21)])
 
 
 if __name__ == '__main__':

@@ -9,6 +9,8 @@ const trialLabel = row => `試行 ${row.trial} / attempt ${row.attempt}`;
 const chapterLabel = i => i === 0 ? '起点' : `+${i}`;
 const anchorColor = 'rgba(205, 45, 57, 0.53)';
 const followingColor = 'rgba(84, 84, 84, 0.55)';
+const previewParams = new URLSearchParams(location.hash.slice(1));
+const preview = previewParams.has('preview');
 let revision, origin, trials = [], total = 0, position = 0, active = -1;
 let generation = 0, animation = 0, recording = null, fileUrl = null, orderNote = '';
 
@@ -95,28 +97,32 @@ async function loadClip() {
     const count = byId('anchor').options.length;
     const following = clip.trials.length;
     const tail = following < 5 ? '（記録末尾）' : '';
-    message('status', `起点 ${byId('anchor').selectedIndex + 1}/${count}件　${outcome(origin)}（${origin.error || '理由なし'}）。起点1回＋後続${following}回${tail}。${orderNote}`);
+    message('status', preview ? `起点　${trialLabel(origin)}　／　後続${following}試行${tail}` :
+      `起点 ${byId('anchor').selectedIndex + 1}/${count}件　${outcome(origin)}（${origin.error || '理由なし'}）。起点1回＋後続${following}回${tail}。${orderNote}`);
     for (const [i, trial] of trials.entries()) {
       prepareTrails(trial, trials.slice(0, i));
       trial.start = total;
       total += trial.span || 1000;
       trial.end = total;
-      const button = document.createElement('button');
-      button.type = 'button';
-      button.className = 'trial';
+      const item = document.createElement(preview ? 'div' : 'button');
+      item.className = 'trial';
       const title = document.createElement('strong');
       title.textContent = `${chapterLabel(i)}　${trialLabel(trial)}`;
       const detail = document.createElement('span');
       const mt = trial.mt === null ? '全MT不明' : `全MT ${trial.mt} ms`;
       detail.textContent = `${trial.phase}・${trial.condition}　${outcome(trial)}　${mt}`;
-      button.append(title, detail);
-      button.title = `${trial.source}（${trial.line}行）`;
-      button.onclick = () => { pause(); draw(trial.start); };
-      byId('chapters').append(button);
+      item.append(title, detail);
+      item.title = `${trial.source}（${trial.line}行）`;
+      if (!preview) {
+        item.type = 'button';
+        item.onclick = () => { pause(); draw(trial.start); };
+      }
+      byId('chapters').append(item);
     }
     byId('seek').max = total;
     byId('viewer').hidden = false;
     draw(0);
+    if (preview) play(Number(byId('speed').value));
   } catch (error) {
     if (version === generation) message('status', error.message, true);
   }
@@ -362,7 +368,17 @@ byId('speed').onchange = () => { if (animation) play(Number(byId('speed').value)
 byId('seek').oninput = () => { pause(); draw(Number(byId('seek').value)); };
 byId('save').onclick = exportVideo;
 byId('cancel').onclick = () => { if (recording) recording.cancelled = true; };
-api('/api/meta').then(meta => {
+if (preview) {
+  document.body.classList.add('preview');
+  const participant = previewParams.get('participant');
+  revision = previewParams.get('revision');
+  byId('participant').add(new Option(participant, participant));
+  byId('criterion').value = 'deviation';
+  const anchor = previewParams.get('anchor');
+  byId('anchor').add(new Option(anchor, anchor));
+  document.querySelector('aside h2').textContent = '再生順';
+  loadClip();
+} else api('/api/meta').then(meta => {
   revision = meta.revision;
   if (!meta.participants.length) return message('status', 'inputCSVに参加者の記録がありません。');
   for (const p of meta.participants) byId('participant').add(new Option(p, p));
