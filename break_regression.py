@@ -1,4 +1,4 @@
-"""Practice MT models with a transient at each scheduled break."""
+"""Practice MT and reciprocal TPe models with a transient at each scheduled break."""
 import numpy as np
 from scipy.optimize import least_squares
 from analysis import analyze
@@ -68,10 +68,11 @@ def fit_recovery(k, means, weights, shape):
     return None if fit is None else fit.x.tolist()
 
 
-def fit_models(n, y, models):
+def fit_models(n, y, models, unit_scale=1):
     fitted, diagnostics = {}, []
     if len(n) < 8:
         return fitted, diagnostics
+    y = y * unit_scale
     post = n > 100
     offsets = (n[post] - 1) % 100
     k, counts = np.unique(offsets, return_counts=True)
@@ -125,17 +126,29 @@ def fit_models(n, y, models):
             joint = optimize(lambda p: predict(n, model, p) - y, start, lower, upper)
             if joint is not None:
                 fitted[model] = (joint.x, joint)
+    if unit_scale != 1:
+        for model, (params, fit) in fitted.items():
+            p = params.copy()
+            p[:2] /= unit_scale
+            if model[1] in ('add', 'shared'):
+                p[3] /= unit_scale
+            fitted[model] = (p, fit)
+        for diag in diagnostics:
+            diag['residual'] = [v / unit_scale for v in diag['residual']]
+            for curve in diag['curves'].values():
+                curve['d'] /= unit_scale
+                curve['rmse'] /= unit_scale
     return fitted, diagnostics
 
 
-def compare(observed):
+def compare(observed, unit_scale=1):
     n = np.array(observed['observedX'], dtype=int)
     y = np.array(observed['observedY'], dtype=float)
-    full, diagnostics = fit_models(n, y, MODELS)
+    full, diagnostics = fit_models(n, y, MODELS, unit_scale)
     folds = []
     for start in (101, 201, 301):
         test = (n >= start) & (n < start + 100)
-        train, _ = fit_models(n[~test], y[~test], MODELS) if test.any() else ({}, [])
+        train, _ = fit_models(n[~test], y[~test], MODELS, unit_scale) if test.any() else ({}, [])
         folds.append((test, train))
     results = {}
     grid = np.arange(1, 401)
@@ -180,12 +193,16 @@ def analyze_breaks(rows, options):
     if (options['phase'] != 'practice' or options['trialStart'] != 1 or options['trialEnd'] != 400
             or options['mtOutlier'] != 'none' or options['excludeBoundaryTrials']):
         raise ValueError('practice 1〜400試行・MT外れ値除外なし・境界除外なしで指定してください')
+    metric = options.get('regressionMetric', 'MT')
+    if metric not in ('MT', '1/TPe'):
+        raise ValueError('回帰対象はMTまたは1/TPeを指定してください')
+    inverse = metric == '1/TPe'
     observations = []
-    result = analyze(rows, options, include_fits=False, observations=observations, observation_metric='MT',
-                     include_c2_c3=True)
+    result = analyze(rows, options, include_fits=False, observations=observations,
+                     observation_metric='TPe' if inverse else 'MT', include_c2_c3=True)
     result.update(regressionFits={}, diagnostics=[])
     for observed in observations:
-        fits, diagnostics = compare(observed)
+        fits, diagnostics = compare(observed, unit_scale=1000 if inverse else 1)
         result['diagnostics'].append(dict(condition=observed['condition'], participant=observed['participant'],
                                           baselines=diagnostics))
         for key, fit in fits.items():

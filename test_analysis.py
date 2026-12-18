@@ -826,6 +826,31 @@ class BreakTests(unittest.TestCase):
                 observations=obs, observation_metric='MT', include_c2_c3=True)
         self.assertEqual([o['condition'] for o in obs], ['C1', 'C2'])
 
+        for row, tpe in zip(rows, [2, 4, 8, 10, 5, None, 1]):
+            row['coreMtMs']['TPe'] = tpe
+        inverse = dict(options, regressionMetric='1/TPe', trialStart=1, trialEnd=400,
+                       mtOutlier='none', excludeBoundaryTrials=False)
+        fits = br.analyze_breaks(rows, inverse)['regressionFits']['M1']
+        self.assertEqual(fits[1]['observedY'], [.25])
+        self.assertEqual(fits[-1]['observedX'], [1])
+        self.assertAlmostEqual(fits[-1]['observedY'][0], (.375 + .125 + .1) / 3)
+
+    def test_inverse_break_units(self):
+        n = np.arange(1, 401)
+        y = br.predict(n, br.MODELS[4], [.03, .02, .01, .4, .2])
+        fits, diag = br.compare(dict(observedX=n, observedY=y), unit_scale=1000)
+        self.assertLess(fits['M5']['cv'], 1e-7)
+        np.testing.assert_allclose(fits['M5']['params'], [.03, .02, .01, .4, .2], atol=1e-6)
+        for item in fits.values():
+            err = np.array(item['y']) - y
+            self.assertAlmostEqual(item['rmse'], np.sqrt(np.mean(err**2)))
+            self.assertLess(item['rmse'], .01)
+        residual = (y - fits['M1']['y'])[100:].reshape(3, 100).mean(axis=0)
+        np.testing.assert_allclose(diag[0]['residual'], residual)
+        for shape, curve in diag[0]['curves'].items():
+            diff = curve['d'] * br.recovery(np.arange(100), shape, curve['f']) - residual
+            self.assertAlmostEqual(curve['rmse'], np.sqrt(np.mean(diff**2)))
+
     def test_resets(self):
         n = np.array([1, 100, 101, 102, 200, 201, 301, 303])
         self.assertEqual(len(set(br.MODELS)), 20)

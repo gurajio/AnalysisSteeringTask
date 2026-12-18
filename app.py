@@ -33,7 +33,7 @@ ROWS = []
 REVISION = secrets.token_hex(16)
 RESULTS = OrderedDict()
 COLORS = {}
-CONDITION_COLORS = {'C1': '#1f77b4', 'C2': '#ff7f0e', 'C3': '#2ca02c', 'C2+C3': '#7651a6'}
+CONDITION_COLORS = {'C1': '#1f77b4', 'C2': '#ff7f0e', 'C3': '#2ca02c'}
 PROFILE_PAGE_SIZE = 6
 
 
@@ -144,18 +144,19 @@ def plot_regression(result, model):
     options = result['options']
     conditions = options['conditions']
     styles = ['-', '--', ':', '-.']
-    for fit in result['regressionFits'][model]:
+    plotted = [fit for fit in result['regressionFits'][model] if fit['condition'] != 'C2+C3']
+    for fit in plotted:
         color = (CONDITION_COLORS.get(fit['condition'], '#0f766e') if options['mode'] == 'mean'
                  else COLORS.get(fit['participant'], '#0f766e'))
         label = series_label(fit)
         ax.scatter(fit['observedX'], fit['observedY'], s=10, alpha=.3, color=color)
         if fit['ok']:
             ax.plot(fit['x'], fit['y'], color=color,
-                    linestyle='-.' if fit['condition'] == 'C2+C3' else styles[conditions.index(fit['condition']) % len(styles)],
+                    linestyle=styles[conditions.index(fit['condition']) % len(styles)],
                     label=label)
     start, end = trial_range(options)
     if start > 1 or end is not None:
-        last = end if end is not None else max([start] + [x for fit in result['regressionFits'][model] for x in fit['observedX']])
+        last = end if end is not None else max([start] + [x for fit in plotted for x in fit['observedX']])
         ax.set_xlim(start - 1, max(last, start))
     if ax.has_data():
         draw_trial_guides(ax)
@@ -165,7 +166,7 @@ def plot_regression(result, model):
     ax.spines[['top', 'right']].set_visible(False)
     ax.grid(axis='y', alpha=.18)
     series_legend(ax)
-    if not result['regressionFits'][model]:
+    if not plotted:
         message = 'Regression is available for practice data only' if options['phase'] != 'practice' else 'No data for the current selection'
         ax.text(.5, .5, message, transform=ax.transAxes, ha='center')
     data = io.BytesIO()
@@ -517,7 +518,7 @@ class Handler(BaseHTTPRequestHandler):
             self.respond(200, (ROOT / 'index.html').read_bytes(), 'text/html; charset=utf-8')
         elif self.path == '/error-report.js':
             self.respond(200, (ROOT / 'error-report.js').read_bytes(), 'text/javascript; charset=utf-8')
-        elif self.path in ('/regression', '/break-regression'):
+        elif self.path in ('/regression', '/break-regression', '/inverse-break-regression'):
             self.respond(200, (ROOT / 'regression.html').read_bytes(), 'text/html; charset=utf-8')
         elif self.path == '/trajectory':
             self.respond(200, (ROOT / 'trajectory.html').read_bytes(), 'text/html; charset=utf-8')
@@ -585,11 +586,11 @@ class Handler(BaseHTTPRequestHandler):
                 result['token'] = token
                 result['charts'] = {k: base64.b64encode(v).decode() for k, v in charts.items()}
                 return self.respond(200, result)
-            if self.path in ('/api/regression', '/api/break-regression'):
+            if self.path in ('/api/regression', '/api/break-regression', '/api/inverse-break-regression'):
                 options = validate(data)
                 options['regressionMetric'] = data.get('regressionMetric', 'MT')
-                if self.path == '/api/break-regression':
-                    options['regressionMetric'] = 'MT'
+                if self.path != '/api/regression':
+                    options['regressionMetric'] = '1/TPe' if self.path == '/api/inverse-break-regression' else 'MT'
                     result = analyze_breaks(ROWS, options)
                     charts = {}
                     for key, fits in result['regressionFits'].items():
@@ -635,6 +636,8 @@ class Handler(BaseHTTPRequestHandler):
                     deviation = 'dev-' + options['deviationMode']
                 if key == 'trend_IP':
                     key_name = 'trend_IP_coreMtMs_nominalID_ms'
+                elif key.startswith('break_') and options.get('regressionMetric') == '1/TPe':
+                    key_name = 'inverse_TPe_' + key
                 else:
                     key_name = key
                 name = f"{key_name}_{deviation}_{options['curveModel']}_A-{options['aBound']}_trials{options['trialStart']}-{options['trialEnd'] if options['trialEnd'] is not None else 'all'}_{options['phase']}_{options['scope']}_{'-'.join(options['conditions'])}_{options['mode']}_bin{options['bin']}_{'counted-core-exit' if options['exclude'] else 'all'}_{boundary}_{options['mtOutlier']}_P{'-'.join(options['participants'])}_{stamp}.png"

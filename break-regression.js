@@ -1,11 +1,17 @@
 if (breakPage) {
-  document.title = 'Steering Lab — 習熟と休憩後の回復';
+  const metric = inverseBreakPage ? '1/TPe' : 'MT';
+  $('regressionMetric').value = metric;
   document.querySelector('header small').textContent = 'STEERING LAB / BREAK RECOVERY';
   const title = document.querySelector('h1');
-  title.textContent = '習熟と休憩後の回復';
+  title.textContent = metric + ' ｜ 習熟と休憩後の回復';
+  document.title = 'Steering Lab — ' + title.textContent;
   title.nextElementSibling.textContent = 'practice 1〜400試行 ｜ 20式で条件を比較 ｜ 休憩後の100試行を順に保留';
-  $('breakLink').href = '/regression';
-  $('breakLink').textContent = '通常の回帰へ';
+  const link = $(inverseBreakPage ? 'inverseBreakLink' : 'breakLink');
+  link.href = '/regression';
+  link.textContent = '通常の回帰へ';
+  if (inverseBreakPage) {
+    title.nextElementSibling.textContent += ' ｜ 各試行の 1/TPe（秒）を参加者内で集計し、条件平均では参加者を等重みで平均します。';
+  }
   $('mode').value = 'mean';
   $('trialEnd').value = '400';
   for (const id of ['regressionMetric','phase','bin','curveModel','aBound','mtOutlier','excludeBoundaryTrials']) {
@@ -27,6 +33,8 @@ function describeModel(key) {
 }
 
 function renderBreaks(r) {
+  const unit=inverseBreakPage?'s':'ms';
+  const metric=r.options.regressionMetric;
   const root=$('result');
   root.replaceChildren(errorReport(r));
   root.classList.remove('stale');
@@ -40,7 +48,7 @@ function renderBreaks(r) {
   heading.append(node('h2','モデル式ごとの条件比較'),jump);
   panel.append(heading,node('p','式を開くと、条件別の適合度・係数・回帰図を比較できます。複数の式を同時に開けます。'));
   if(r.diagnostics.some(d=>d.condition==='C2+C3')){
-    panel.append(node('p','C2・C3平均（C2+C3・紫の一点鎖線）は、各試行でC2・C3の有効な参加者だけを等重みで平均し、その推移に直接回帰した結果です。','muted'));
+    panel.append(node('p','C2・C3平均は、各試行で両条件の有効な参加者を等重みで平均し、その推移に直接回帰した結果です。表とランキングにのみ表示します。','muted'));
   }
   const rankings=r.diagnostics.map((d,i)=>Object.values(r.regressionFits)
     .map(rows=>rows[i]).filter(f=>Number.isFinite(f.adjusted))
@@ -66,7 +74,7 @@ function renderBreaks(r) {
   r.diagnostics.forEach((d,i)=>{
     const best=Object.values(r.regressionFits).map(rows=>rows[i]).filter(f=>f.cv!=null).sort((a,b)=>a.cv-b.cv)[0];
     if(!best){winners.append(node('span',label(d)+'　3分割CV不可'));return}
-    const button=node('button',label(d)+'　'+best.model+'　'+fmt(best.cv)+' ms');
+    const button=node('button',label(d)+'　'+best.model+'　'+fmt(best.cv)+' '+unit);
     button.onclick=()=>openModel(best.model);
     winners.append(button);
   });
@@ -91,15 +99,15 @@ function renderBreaks(r) {
   for(const [key,fits] of Object.entries(r.regressionFits)){
     const section=node('details',undefined,'break-model');
     const title=node('summary');
-    title.append(node('strong',key),node('span',describeModel(key),'formula'));
+    title.append(node('strong',key),node('span',metric+' = '+describeModel(key),'formula'));
     section.append(title);
     sections.set(key,section);
     jump.add(new Option(key+'　'+describeModel(key),key));
     const individual=r.options.mode==='individual';
     const id=f=>f.condition==='C2+C3'?'C2・C3平均':individual?f.condition+' · '+f.participant:f.condition;
-    section.append(conditionTable(['CV RMSE (ms)','RMSE (ms)','調整済 R²','AICc','R²','点数','状態'],
+    section.append(conditionTable(['CV RMSE ('+unit+')','RMSE ('+unit+')','調整済 R²','AICc','R²','点数','状態'],
       fits.map(f=>[id(f),...[f.cv,f.rmse,f.adjusted,f.aicc,f.r2].map(fmt),f.points,f.warning||'収束'])));
-    section.append(node('h3','推定係数と保留区間別 RMSE（ms）'),
+    section.append(node('h3','推定係数と保留区間別 RMSE（'+unit+'）'),
       conditionTable(['a','b','c','d','f','101–200','201–300','301–400'],
         fits.map(f=>[id(f),...Array.from({length:5},(_,j)=>fmt(f.params?.[j])),...[0,1,2].map(j=>fmt(f.folds?.[j]))])));
     const chartKey='break_'+key;
@@ -131,14 +139,14 @@ function renderBreaks(r) {
   root.append(details);
   function refresh(){
     const d=r.diagnostics[Number(pick.value)];
-    residual.replaceChildren(node('p',label(d)+'　休憩後の観測MT − 習熟のみの予測MT。各 k の有効点数で重み付けして回復関数を推定しています。'));
+    residual.replaceChildren(node('p',label(d)+'　休憩後の '+metric+' の観測値 − 習熟のみの予測値。各 k の有効点数で重み付けして回復関数を推定しています。'));
     const names={exp:'指数',power:'べき乗',linear:'線形',step:'ステップ'};
     for(const diag of d.baselines){
       residual.append(node('h3',diag.base==='exp'?'M1 指数習熟':'M2 べき乗習熟'),
-        table(['回復関数','d (ms)','f','残差平均への RMSE (ms)'],Object.entries(names).map(([s,name])=>{
+        table(['回復関数','d ('+unit+')','f','残差平均への RMSE ('+unit+')'],Object.entries(names).map(([s,name])=>{
           const c=diag.curves[s];return [name,fmt(c?.d),fmt(c?.f),fmt(c?.rmse)]})));
       const list=node('details');
-      list.append(node('summary','k 別の平均残差'),table(['k','有効点数','平均残差 (ms)'],diag.k.map((k,j)=>[k,diag.count[j],fmt(diag.residual[j])])));
+      list.append(node('summary','k 別の平均残差'),table(['k','有効点数','平均残差 ('+unit+')'],diag.k.map((k,j)=>[k,diag.count[j],fmt(diag.residual[j])])));
       residual.append(list);
     }
   }
@@ -146,9 +154,9 @@ function renderBreaks(r) {
   refresh();
   const notes=node('details',undefined,'panel');
   notes.append(node('summary','式と評価指標の読み方'),
-    node('p','n は元の試行番号です。M1〜M20では最初の100試行は休憩項が0、101・201・301試行目で k=0 に戻ります。d は加算では ms、乗算では比率です。M19 は未習熟量に比例し、M20 は速度 c を共有します。'),
+    node('p','n は元の試行番号です。M1〜M20では最初の100試行は休憩項が0、101・201・301試行目で k=0 に戻ります。a・b と加算型の d の単位は '+unit+'、乗算型の d は比率です。M19 は未習熟量に比例し、M20 は速度 c を共有します。'),
     node('p','a, b, d は非負。指数・べき乗の速度はそれぞれ 0.000001〜5、0.001〜5、線形の f は 0.000001〜1、ステップは 1〜100 の整数です。制約境界や係数の不安定性に注意してください。'),
-    node('p','M1〜M20では休憩後の各100試行を順に外して再推定し、全保留点の二乗誤差平均の平方根を CV RMSE とします。表の3区間は各保留区間の RMSE（ms）です。未来の試行も学習に使うため、将来予測の評価とは異なります。'),
+    node('p','M1〜M20では休憩後の各100試行を順に外して再推定し、全保留点の二乗誤差平均の平方根を CV RMSE とします。表の3区間は各保留区間の RMSE（'+unit+'）です。未来の試行も学習に使うため、将来予測の評価とは異なります。'),
     node('p','ほかの指標は全有効点で推定。調整済 R² の残差自由度は点数−平均関数の係数数。AICc は誤差分散も1係数に含め、共通定数を省略。ステップの閾値も1係数とした近似値です。各条件・各参加者の同じ観測値の中で比較してください。'));
   const excluded=node('details',undefined,'panel');
   excluded.append(node('summary','除外した試行（'+r.excluded.length+'件）'));

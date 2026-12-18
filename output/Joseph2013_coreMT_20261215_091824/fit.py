@@ -84,28 +84,29 @@ print('C3 ordered',np.sqrt(sse/400),400*np.log(sse/400)+18+180/390,beta,rates)
 ordered_rmse=np.sqrt(sse/400)
 ordered_aicc=400*np.log(sse/400)+18+180/390
 names=['式1　二時間尺度','式2　べき乗','式3　指数']
-colors=['#1676ad','#ce6400','#20843c','#7651a6']
+colors=['#1676ad','#ce6400','#20843c']
 def table(headers,rows):
     return '<div><table><thead><tr>'+''.join(f'<th>{h}</th>' for h in headers)+'</tr></thead><tbody>'+''.join('<tr>'+''.join(f'<td>{v}</td>' for v in row)+'</tr>' for row in rows)+'</tbody></table></div>'
 
 def chart(j):
-    top=500*np.ceil(max(max(max(y),max(f[3])) for y,fits in groups.values() for f in fits)/500)
+    plotted={cond:groups[cond] for cond in options["conditions"]}
+    top=500*np.ceil(max(max(max(y),max(f[3])) for y,fits in plotted.values() for f in fits)/500)
     def point(i,v):
         return f'{65+i*2.27:.2f},{305-275*v/top:.2f}'
-    parts=['<svg viewBox="0 0 1000 350" role="img" aria-label="3条件とC2・C3の平均core MTと選択式の回帰曲線"><text x="10" y="16">ms</text>']
+    parts=['<svg viewBox="0 0 1000 350" role="img" aria-label="3条件の平均core MTと選択式の回帰曲線"><text x="10" y="16">ms</text>']
     for v in np.arange(0,top+1,500):
         h=305-275*v/top
         parts.append(f'<path d="M65 {h}H973" stroke="#e1e7eb"/><text x="55" y="{h+5}" text-anchor="end">{v:.0f}</text>')
     for i in range(0,401,100):
         x=65+i*2.27
         parts.append(f'<path d="M{x} 30V305" stroke="#9caeb5" stroke-dasharray="4 4"/><text x="{x}" y="325" text-anchor="middle">{i}</text>')
-    for color,(cond,(y,fits)) in zip(colors,groups.items()):
+    for color,(cond,(y,fits)) in zip(colors,plotted.items()):
         for i,v in zip(n,y):
             x,h=point(i,v).split(',')
             parts.append(f'<circle cx="{x}" cy="{h}" r="1.8" fill="{color}" opacity=".28"><title>{cond}　n={i}　{v:.2f} ms</title></circle>')
-    for i,(y,fits) in enumerate(groups.values()):
+    for i,(y,fits) in enumerate(plotted.values()):
         points=' '.join(point(trial,v) for trial,v in zip(n,fits[j][3]))
-        dash=['none','8 4','2 4','10 4 2 4'][i]
+        dash=['none','8 4','2 4'][i]
         parts.append(f'<polyline points="{points}" stroke="{colors[i]}" stroke-width="2.5" stroke-dasharray="{dash}" fill="none"/>')
     return ''.join(parts)+'<text x="510" y="345" text-anchor="middle">練習試行番号</text></svg>'
 
@@ -126,7 +127,7 @@ tbody tr:nth-child(4) td:first-child{color:#7651a6}td:first-child{font-weight:bo
 <small>STEERING TASK　 /　 PRACTICE　 /　 CORE MT</small>
 <h1>反復練習とブロック開始時のMT変化</h1>
 <p>Joseph, King &amp; Newell（2013）「Task Difficulty and the Time Scales of Warm-Up and Motor Learning」pp.233–235 の式（1）〜（3）を条件別とC2・C3の平均に適用。</p>
-<section><h2>3式の適合度</h2><p>全30名、各条件10名。C2・C3平均は、各試行でC2・C3の有効な参加者だけを等重みで平均し、得られた400点に直接回帰。RMSEはms単位。ΔAICcは同一条件の最小値との差。</p>"""
+<section><h2>3式の適合度</h2><p>全30名、各条件10名。C2・C3平均は、各試行でC2・C3の有効な参加者だけを等重みで平均し、得られた400点に直接回帰。C2・C3平均は表とランキングにのみ表示。RMSEはms単位。ΔAICcは同一条件の最小値との差。</p>"""
 formulas=['V∞ + αₛ exp(−γₛ n) + αⱼ exp(−γ𝒻 t)','V∞ + α n<sup>−γ</sup>','V∞ + α exp(−γ n)']
 rankings=[]
 for cond,(_,fits) in groups.items():
@@ -138,7 +139,7 @@ html+='</div><p>各列を調整済み R² の高い順に表示。式名から�
 html+='<nav>'+''.join(f'<a href="#model{j+1}">{name}</a>' for j,name in enumerate(names))+'</nav>'
 html+='''<p>3条件とも式1のAICcが最小。C3では長期と短期に想定した速度の順序が逆転したため、成分の解釈に注意が必要。</p>
 <p>n は累積試行番号、j はブロック番号、t = n − 100(j − 1)。原論文の練習日を100試行のブロックに対応させ、第1ブロックから t = 1〜100 とした。表1の係数数と本文の説明から、ブロック別に振幅を変え、速度は共通とした。式1は8係数、式2・3は各3係数。</p></section>'''
-labels=['C1 ベースライン','C2 長距離・幅広','C3 短距離・幅狭','C2・C3平均']
+labels=['C1 ベースライン','C2 長距離・幅広','C3 短距離・幅狭']
 for j,name in enumerate(names):
     html+=f'<section id="model{j+1}"><h2>{name}</h2><p class="formula">{formulas[j]}</p>'
     metrics,coeffs,amplitudes,first=[],[],[],[]
